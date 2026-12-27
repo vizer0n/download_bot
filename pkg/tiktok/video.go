@@ -1,12 +1,15 @@
 package tiktok
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"log"
 	"os"
-	"time"
+	"path/filepath"
+	"strings"
 
 	"download_bot/pkg/interfaces"
 
@@ -14,29 +17,63 @@ import (
 	"golang.org/x/net/html/atom"
 )
 
-type TiktokVideo struct {
-	width           float64
-	height          float64
-	duration        float64
-	service         TiktokService
-	base_url        string
-	html            *html.Node
-	video_link      string
-	video_name      string
-	video_path      string
-	thumbnail_link  string
-	thumbnail_name  string
-	thumbnail_path  string
-	sound_link      string
-	sound_name      string
-	sound_performer string
-	sound_title     string
-	sound_path      string
-	sound_duration  float64
+// ErrVideoNotFound is returned when the TikTok page has no usable video data.
+var ErrVideoNotFound = errors.New("tiktok: video data not found")
+
+type tiktokPage struct {
+	DefaultScope struct {
+		VideoDetail struct {
+			ItemInfo struct {
+				ItemStruct *itemStruct `json:"itemStruct"`
+			} `json:"itemInfo"`
+		} `json:"webapp.video-detail"`
+	} `json:"__DEFAULT_SCOPE__"`
 }
 
-func NewTiktokVideo(service *TiktokService, url string) interfaces.VideoObject {
-	return &TiktokVideo{service: *service, base_url: url}
+type itemStruct struct {
+	ID     string `json:"id"`
+	Author struct {
+		UniqueID string `json:"uniqueId"`
+	} `json:"author"`
+	Video *struct {
+		Width       float64 `json:"width"`
+		Height      float64 `json:"height"`
+		Duration    float64 `json:"duration"`
+		OriginCover string  `json:"originCover"`
+		PlayAddr    string  `json:"playAddr"`
+	} `json:"video"`
+	Music *struct {
+		PlayURL    string  `json:"playUrl"`
+		AuthorName string  `json:"authorName"`
+		Title      string  `json:"title"`
+		Duration   float64 `json:"duration"`
+	} `json:"music"`
+}
+
+type TiktokVideo struct {
+	width       float64
+	height      float64
+	duration    float64
+	service     *TiktokService
+	baseURL     string
+	html        *html.Node
+	videoLink   string
+	videoName   string
+	videoPath   string
+	thumbLink   string
+	thumbName   string
+	thumbPath   string
+	soundLink   string
+	soundName   string
+	soundPath   string
+	performer   string
+	title       string
+	soundDur    float64
+	downloadDir string
+}
+
+func NewTiktokVideo(service *TiktokService, rawURL string) interfaces.VideoObject {
+	return &TiktokVideo{service: service, baseURL: rawURL}
 }
 
 func (tv *TiktokVideo) GetServiceName() string {
@@ -44,146 +81,192 @@ func (tv *TiktokVideo) GetServiceName() string {
 }
 
 func (tv *TiktokVideo) GetHTML() error {
-	req, _ := tv.service.newRequest("GET", tv.base_url)
+	ctx, cancel := context.WithTimeout(context.Background(), pageRequestTimeout)
+	defer cancel()
 
-	startTime := time.Now().Second()
-	resp, err := tv.service.Client.Do(req)
+	page, err := tv.service.FetchPage(ctx, tv.baseURL)
 	if err != nil {
-		return err
+		return fmt.Errorf("tiktok: fetch page: %w", err)
 	}
-	endTime := time.Now().Second()
-	log.Print("HTML файл загружен за ", endTime-startTime, " секунд")
 
-	defer resp.Body.Close()
-
-	tv.html, err = html.Parse(resp.Body)
+	doc, err := html.Parse(bytes.NewReader(page))
 	if err != nil {
-		return err
+		return fmt.Errorf("tiktok: parse page: %w", err)
 	}
+	tv.html = doc
 	return nil
 }
 
 func (tv *TiktokVideo) GetVideoInfo() error {
+	if tv.html == nil {
+		return errors.New("tiktok: page is not loaded")
+	}
+
+	var payload string
 	for n := range tv.html.Descendants() {
-		if n.Type == html.ElementNode && n.DataAtom == atom.Script {
-			for _, a := range n.Attr {
-				if a.Key == "id" && a.Val == "__UNIVERSAL_DATA_FOR_REHYDRATION__" {
-					var data_map map[string]any
-					data := []byte(n.FirstChild.Data)
-
-					file, err := os.Create("test.json")
-					if err != nil {
-						return err
-					}
-					_, err = file.Write(data)
-					if err != nil {
-						return err
-					}
-					if err := json.Unmarshal(data, &data_map); err != nil {
-						return err
-					}
-
-					if root, ok := data_map["__DEFAULT_SCOPE__"].(map[string]any); ok {
-						if webapp, ok := root["webapp.video-detail"].(map[string]any); ok {
-							if itemInfo, ok := webapp["itemInfo"].(map[string]any); ok {
-								if itemStruct, ok := itemInfo["itemStruct"].(map[string]any); ok {
-									id := itemStruct["id"].(string)
-									author := itemStruct["author"].(map[string]any)["uniqueId"].(string)
-									name := author + "__" + id
-									tv.video_name = name + ".mp4"
-									tv.thumbnail_name = name + ".jpg"
-									tv.sound_link = itemStruct["music"].(map[string]any)["playUrl"].(string)
-									tv.sound_name = name + ".mp3"
-									tv.sound_performer = itemStruct["music"].(map[string]any)["authorName"].(string)
-									tv.sound_title = itemStruct["music"].(map[string]any)["title"].(string)
-									tv.sound_duration = itemStruct["music"].(map[string]any)["duration"].(float64)
-									if video, ok := itemStruct["video"].(map[string]any); ok {
-										tv.duration = video["duration"].(float64)
-										tv.width = video["width"].(float64)
-										tv.height = video["height"].(float64)
-										tv.thumbnail_link = video["originCover"].(string)
-										if playAddr, ok := video["playAddr"].(string); ok {
-											tv.video_link = playAddr
-											return nil
-										}
-									}
-								}
-							}
-						}
-					}
+		if n.Type != html.ElementNode || n.DataAtom != atom.Script {
+			continue
+		}
+		for _, a := range n.Attr {
+			if a.Key == "id" && a.Val == "__UNIVERSAL_DATA_FOR_REHYDRATION__" {
+				if n.FirstChild != nil {
+					payload = n.FirstChild.Data
 				}
+				break
+			}
+		}
+		if payload != "" {
+			break
+		}
+	}
+	if payload == "" {
+		return fmt.Errorf("%w: page data script not found", ErrVideoNotFound)
+	}
+
+	var page tiktokPage
+	if err := json.Unmarshal([]byte(payload), &page); err != nil {
+		return fmt.Errorf("tiktok: decode page data: %w", err)
+	}
+
+	item := page.DefaultScope.VideoDetail.ItemInfo.ItemStruct
+	if item == nil || item.Video == nil {
+		return fmt.Errorf("%w: itemStruct or video is missing", ErrVideoNotFound)
+	}
+
+	id := strings.TrimSpace(item.ID)
+	author := strings.TrimSpace(item.Author.UniqueID)
+	if id == "" || author == "" {
+		return fmt.Errorf("%w: video id or author is missing", ErrVideoNotFound)
+	}
+
+	playAddr := strings.TrimSpace(item.Video.PlayAddr)
+	if playAddr == "" {
+		return fmt.Errorf("%w: playAddr is empty", ErrVideoNotFound)
+	}
+	if _, err := tv.service.parseAllowedURL(playAddr, true); err != nil {
+		return fmt.Errorf("%w: playAddr: %v", ErrVideoNotFound, err)
+	}
+
+	name := sanitizeFilePart(author) + "__" + sanitizeFilePart(id)
+
+	// Optional fields are used only when they are present and contain allowed URLs.
+	var thumbLink, thumbName string
+	if cover := strings.TrimSpace(item.Video.OriginCover); cover != "" {
+		if _, err := tv.service.parseAllowedURL(cover, true); err == nil {
+			thumbLink = cover
+			thumbName = name + ".jpg"
+		}
+	}
+
+	var soundLink, soundName, performer, title string
+	var soundDuration float64
+	if m := item.Music; m != nil {
+		if playURL := strings.TrimSpace(m.PlayURL); playURL != "" {
+			if _, err := tv.service.parseAllowedURL(playURL, true); err == nil {
+				soundLink = playURL
+				soundName = name + ".mp3"
+				performer = m.AuthorName
+				title = m.Title
+				soundDuration = m.Duration
 			}
 		}
 	}
-	return errors.New("playAddr не был извлечён")
+
+	tv.videoName = name + ".mp4"
+	tv.videoLink = playAddr
+	tv.thumbLink = thumbLink
+	tv.thumbName = thumbName
+	tv.soundLink = soundLink
+	tv.soundName = soundName
+	tv.performer = performer
+	tv.title = title
+	tv.soundDur = soundDuration
+	tv.width = item.Video.Width
+	tv.height = item.Video.Height
+	tv.duration = item.Video.Duration
+	return nil
+}
+
+func sanitizeFilePart(value string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(value) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	result := strings.Trim(b.String(), "_-")
+	if result == "" {
+		return "unknown"
+	}
+	if len(result) > 64 {
+		result = result[:64]
+	}
+	return result
 }
 
 func (tv *TiktokVideo) GetVideoLink() string {
-	return tv.video_link
+	return tv.videoLink
 }
 
 func (tv *TiktokVideo) DownloadAll() error {
-	os.MkdirAll("downloads/tiktok/videos", os.ModePerm)
-	os.MkdirAll("downloads/tiktok/thumbnails", os.ModePerm)
-	os.MkdirAll("downloads/tiktok/sounds", os.ModePerm)
-
-	tv.video_path = "./downloads/tiktok/videos/" + tv.video_name
-	tv.thumbnail_path = "downloads/tiktok/thumbnails/" + tv.thumbnail_name
-	tv.sound_path = "downloads/tiktok/sounds/" + tv.sound_name
-
-	err := tv.downloadSome(tv.video_link, tv.video_path)
-	if err != nil {
-		return err
+	if tv.videoLink == "" || tv.videoName == "" {
+		return errors.New("tiktok: video is not resolved")
+	}
+	if tv.downloadDir != "" {
+		_ = tv.Cleanup()
 	}
 
-	err = tv.downloadSome(tv.thumbnail_link, tv.thumbnail_path)
+	dir, err := os.MkdirTemp("", "download_bot-*")
 	if err != nil {
-		return err
+		return fmt.Errorf("tiktok: create temporary directory: %w", err)
+	}
+	tv.downloadDir = dir
+	tv.videoPath = filepath.Join(dir, tv.videoName)
+
+	if err := tv.downloadAsset(tv.videoLink, tv.videoPath, MediaVideo); err != nil {
+		_ = tv.Cleanup()
+		return fmt.Errorf("tiktok: download video: %w", err)
+	}
+	log.Printf("Видео загружено: %s", tv.videoName)
+
+	if tv.thumbLink != "" && tv.thumbName != "" {
+		tv.thumbPath = filepath.Join(dir, tv.thumbName)
+		if err := tv.downloadAsset(tv.thumbLink, tv.thumbPath, MediaImage); err != nil {
+			log.Printf("Превью не загружено, видео будет отправлено без него: %v", err)
+			tv.thumbPath = ""
+		}
 	}
 
-	err = tv.downloadSome(tv.sound_link, tv.sound_path)
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (tv *TiktokVideo) downloadSome(link string, path string) error {
-	resp_body, err := tv.service.FetchFile(link)
-	if err != nil {
-		return err
-	}
-	defer resp_body.Close()
-
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	if _, err := io.Copy(file, resp_body); err != nil {
-		return err
+	if tv.soundLink != "" && tv.soundName != "" {
+		tv.soundPath = filepath.Join(dir, tv.soundName)
+		if err := tv.downloadAsset(tv.soundLink, tv.soundPath, MediaAudio); err != nil {
+			log.Printf("Звук не загружен, будет отправлено только видео: %v", err)
+			tv.soundPath = ""
+		}
 	}
 	return nil
 }
 
-func (tv *TiktokVideo) Delete() error {
-	err := os.Remove(tv.video_path)
-	if err != nil {
-		return err
-	}
+func (tv *TiktokVideo) downloadAsset(link, dst string, kind MediaKind) error {
+	ctx, cancel := context.WithTimeout(context.Background(), assetTimeout)
+	defer cancel()
+	return tv.service.Download(ctx, link, dst, kind)
+}
 
-	err = os.Remove(tv.thumbnail_path)
-	if err != nil {
-		return err
+// Cleanup removes the per-request temporary directory with all downloaded files.
+func (tv *TiktokVideo) Cleanup() error {
+	if tv.downloadDir == "" {
+		return nil
 	}
-
-	err = os.Remove(tv.sound_path)
-	if err != nil {
-		return err
-	}
-	return nil
+	err := os.RemoveAll(tv.downloadDir)
+	tv.downloadDir = ""
+	tv.videoPath = ""
+	tv.thumbPath = ""
+	tv.soundPath = ""
+	return err
 }
 
 func (tv *TiktokVideo) GetDuration() float64 {
@@ -191,19 +274,19 @@ func (tv *TiktokVideo) GetDuration() float64 {
 }
 
 func (tv *TiktokVideo) GetSoundDuration() float64 {
-	return tv.sound_duration
+	return tv.soundDur
 }
 
 func (tv *TiktokVideo) GetSoundPerformer() string {
-	return tv.sound_performer
+	return tv.performer
 }
 
 func (tv *TiktokVideo) GetSoundTitle() string {
-	return tv.sound_title
+	return tv.title
 }
 
 func (tv *TiktokVideo) GetSoundName() string {
-	return tv.sound_name
+	return tv.soundName
 }
 
 func (tv *TiktokVideo) GetWidth() float64 {
@@ -215,17 +298,17 @@ func (tv *TiktokVideo) GetHeight() float64 {
 }
 
 func (tv *TiktokVideo) GetVideoName() string {
-	return tv.video_name
+	return tv.videoName
 }
 
 func (tv *TiktokVideo) GetVideoPath() string {
-	return tv.video_path
+	return tv.videoPath
 }
 
 func (tv *TiktokVideo) GetThumbnailPath() string {
-	return tv.thumbnail_path
+	return tv.thumbPath
 }
 
 func (tv *TiktokVideo) GetSoundPath() string {
-	return tv.sound_path
+	return tv.soundPath
 }

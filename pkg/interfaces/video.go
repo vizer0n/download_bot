@@ -17,5 +17,5 @@ type VideoObject interface {
 	GetVideoName() string
 	GetVideoLink() string
 	DownloadAll() error
-	Delete() error
+	Cleanup() error
 }
