@@ -1,2 +1,5 @@
 .env
 downloads
+*.db
+*.db-shm
+*.db-wal

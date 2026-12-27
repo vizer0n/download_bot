@@ -5,41 +5,52 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	hd "download_bot/pkg/handlers"
 	rt "download_bot/pkg/router"
+	"download_bot/pkg/storage"
 	tt "download_bot/pkg/tiktok"
 
 	"github.com/joho/godotenv"
 	tele "gopkg.in/telebot.v4"
 )
 
-func loadConfig() (string, hd.ChatAllowlist, error) {
+const defaultDBPath = "download_bot.db"
+
+func loadConfig() (string, string, error) {
 	// Variables already present in the environment take precedence over .env.
 	_ = godotenv.Load()
 
 	token := os.Getenv("TOKEN")
 	if token == "" {
-		return "", nil, errors.New("TOKEN is not set")
+		return "", "", errors.New("TOKEN is not set")
 	}
 
-	allowed, err := hd.ParseAllowedChats(os.Getenv("ALLOWED_CHAT_IDS"))
-	if err != nil {
-		return "", nil, err
+	dbPath := strings.TrimSpace(os.Getenv("DB_PATH"))
+	if dbPath == "" {
+		dbPath = defaultDBPath
 	}
-	if len(allowed) == 0 {
-		return "", nil, errors.New("ALLOWED_CHAT_IDS is empty")
-	}
-	return token, allowed, nil
+	return token, dbPath, nil
 }
 
 func main() {
-	token, allowed, err := loadConfig()
+	token, dbPath, err := loadConfig()
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	store, err := storage.Open(dbPath)
+	if err != nil {
+		log.Fatalf("Не удалось открыть базу данных %s: %v", dbPath, err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			log.Printf("Не удалось закрыть базу данных: %v", err)
+		}
+	}()
 
 	tiktok := tt.NewTiktokClient()
 	appRouter := rt.NewRouter(tiktok)
@@ -53,7 +64,8 @@ func main() {
 		log.Fatal(err)
 	}
 
-	hd.RegisterHandlers(bot, appRouter, allowed)
+	hd.RegisterHandlers(bot, appRouter, store)
+	log.Printf("База данных кэша: %s", dbPath)
 
 	done := make(chan struct{})
 	go func() {

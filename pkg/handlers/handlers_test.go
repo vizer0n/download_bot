@@ -1,35 +1,90 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"download_bot/pkg/interfaces"
 	"download_bot/pkg/router"
+	"download_bot/pkg/storage"
 
 	tele "gopkg.in/telebot.v4"
 )
+
+type fakeAPI struct {
+	tele.API
+	sent              []interface{}
+	videoFileID       string
+	audioFileID       string
+	failVideoFileIDs  map[string]bool
+	failAudioFileIDs  map[string]bool
+	failAudioUpload   bool
+	internalSendError error
+}
+
+func (a *fakeAPI) Send(_ tele.Recipient, what interface{}, _ ...interface{}) (*tele.Message, error) {
+	a.sent = append(a.sent, what)
+	switch media := what.(type) {
+	case *tele.Video:
+		if a.internalSendError != nil {
+			return nil, a.internalSendError
+		}
+		if a.failVideoFileIDs[media.FileID] {
+			return nil, errors.New("invalid video file_id")
+		}
+		fileID := a.videoFileID
+		if fileID == "" {
+			fileID = "video-file-id"
+		}
+		return &tele.Message{Video: &tele.Video{File: tele.File{FileID: fileID}}}, nil
+	case *tele.Audio:
+		if a.internalSendError != nil {
+			return nil, a.internalSendError
+		}
+		if a.failAudioUpload && media.FileID == "" {
+			return nil, errors.New("audio upload failed")
+		}
+		if a.failAudioFileIDs[media.FileID] {
+			return nil, errors.New("invalid audio file_id")
+		}
+		fileID := a.audioFileID
+		if fileID == "" {
+			fileID = "audio-file-id"
+		}
+		return &tele.Message{Audio: &tele.Audio{File: tele.File{FileID: fileID}}}, nil
+	default:
+		return &tele.Message{}, nil
+	}
+}
 
 type fakeContext struct {
 	tele.Context
 	chat   *tele.Chat
 	msg    *tele.Message
-	sent   []interface{}
+	api    *fakeAPI
 	notify int
 }
 
-func (c *fakeContext) Chat() *tele.Chat             { return c.chat }
-func (c *fakeContext) Message() *tele.Message       { return c.msg }
-func (c *fakeContext) Notify(tele.ChatAction) error { c.notify++; return nil }
-func (c *fakeContext) Send(what interface{}, _ ...interface{}) error {
-	c.sent = append(c.sent, what)
+func (c *fakeContext) Chat() *tele.Chat          { return c.chat }
+func (c *fakeContext) Message() *tele.Message    { return c.msg }
+func (c *fakeContext) Bot() tele.API             { return c.api }
+func (c *fakeContext) Recipient() tele.Recipient { return c.chat }
+func (c *fakeContext) ThreadID() int             { return 0 }
+func (c *fakeContext) Notify(tele.ChatAction) error {
+	c.notify++
 	return nil
+}
+func (c *fakeContext) Send(what interface{}, opts ...interface{}) error {
+	_, err := c.api.Send(c.chat, what, opts...)
+	return err
 }
 
 func newContext(chatID int64, text string) *fakeContext {
 	return &fakeContext{
 		chat: &tele.Chat{ID: chatID, Username: "tester"},
 		msg:  &tele.Message{Text: text},
+		api:  &fakeAPI{},
 	}
 }
 
@@ -66,114 +121,97 @@ func (v *stubVideo) DownloadAll() error        { return v.downloadErr }
 func (v *stubVideo) Cleanup() error            { v.cleanupCalled = true; return nil }
 
 type stubService struct {
-	video *stubVideo
+	video         *stubVideo
+	newVideoCalls int
 }
 
 func (s *stubService) GetName() string                        { return "stub" }
-func (s *stubService) NewVideo(string) interfaces.VideoObject { return s.video }
+func (s *stubService) NewVideo(string) interfaces.VideoObject { s.newVideoCalls++; return s.video }
 func (s *stubService) Match(string) bool                      { return true }
 
-func TestParseAllowedChats(t *testing.T) {
-	allowed, err := ParseAllowedChats("8570385587, 964220729\n-100123;42")
-	if err != nil {
-		t.Fatalf("ParseAllowedChats() error = %v", err)
-	}
-	for _, id := range []int64{8570385587, 964220729, -100123, 42} {
-		if !allowed.Contains(id) {
-			t.Errorf("allowed does not contain %d", id)
-		}
-	}
-	if allowed.Contains(0) {
-		t.Error("allowed unexpectedly contains 0")
-	}
-
-	for _, value := range []string{"abc", "1, nope", "0", "1.5"} {
-		if _, err := ParseAllowedChats(value); err == nil {
-			t.Errorf("ParseAllowedChats(%q) error = nil, want error", value)
-		}
-	}
-
-	empty, err := ParseAllowedChats(" \n\t ")
-	if err != nil || len(empty) != 0 {
-		t.Fatalf("ParseAllowedChats(empty) = %v, %v", empty, err)
-	}
+type stubStore struct {
+	entry       storage.Entry
+	found       bool
+	getErr      error
+	saveErr     error
+	deleteErr   error
+	getKeys     []string
+	savedKey    string
+	savedEntry  storage.Entry
+	deletedKeys []string
 }
 
-func TestStartHandlerAllowlist(t *testing.T) {
-	allowed := ChatAllowlist{1: {}}
-	blocked := newContext(2, "/start")
-	if err := startHandler(allowed)(blocked); err != nil {
-		t.Fatal(err)
-	}
-	if len(blocked.sent) != 0 {
-		t.Fatalf("blocked chat received %d messages", len(blocked.sent))
-	}
-
-	ok := newContext(1, "/start")
-	if err := startHandler(allowed)(ok); err != nil {
-		t.Fatal(err)
-	}
-	if len(ok.sent) != 1 {
-		t.Fatalf("allowed chat received %d messages, want 1", len(ok.sent))
-	}
+func (s *stubStore) Get(_ context.Context, link string) (storage.Entry, bool, error) {
+	s.getKeys = append(s.getKeys, link)
+	return s.entry, s.found, s.getErr
 }
 
-func TestTextHandlerUnknownChatIgnored(t *testing.T) {
-	rt := router.NewRouter()
-	c := newContext(2, "tiktok.com")
-	c.chat.Username = ""
-	handler := withRecover(ChatAllowlist{1: {}}, textHandler(rt, ChatAllowlist{1: {}}))
-	if err := handler(c); err != nil {
+func (s *stubStore) Save(_ context.Context, link string, entry storage.Entry) error {
+	s.savedKey = link
+	s.savedEntry = entry
+	return s.saveErr
+}
+
+func (s *stubStore) Delete(_ context.Context, link string) error {
+	s.deletedKeys = append(s.deletedKeys, link)
+	return s.deleteErr
+}
+
+func (s *stubStore) Close() error { return nil }
+
+const testVideoLink = "https://www.tiktok.com/@account._.deleted_5/video/7678326515695717639?is_from_webapp=1"
+const testCacheKey = "tiktok:video:7678326515695717639"
+
+func TestStartHandlerPublic(t *testing.T) {
+	c := newContext(123456, "/start")
+	if err := startHandler()(c); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.sent) != 0 {
-		t.Fatalf("blocked chat received %d messages", len(c.sent))
+	if len(c.api.sent) != 1 {
+		t.Fatalf("sent %d messages, want 1", len(c.api.sent))
+	}
+	if _, ok := c.api.sent[0].(string); !ok {
+		t.Fatalf("response type = %T, want string", c.api.sent[0])
 	}
 }
 
 func TestTextHandlerUnknownService(t *testing.T) {
-	allowed := ChatAllowlist{1: {}}
-	c := newContext(1, "привет")
-	if err := textHandler(router.NewRouter(), allowed)(c); err != nil {
+	c := newContext(999, "привет")
+	if err := textHandler(router.NewRouter(), &stubStore{})(c); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.sent) != 1 {
-		t.Fatalf("sent = %d, want 1 error message", len(c.sent))
+	if len(c.api.sent) != 1 {
+		t.Fatalf("sent %d messages, want 1 error message", len(c.api.sent))
 	}
-	if msg, ok := c.sent[0].(string); !ok || msg == "" {
-		t.Fatalf("unexpected response: %#v", c.sent[0])
+	if msg, ok := c.api.sent[0].(string); !ok || msg == "" {
+		t.Fatalf("unexpected response: %#v", c.api.sent[0])
 	}
 }
 
-func TestWithRecoverAllowsOnlyAllowedChats(t *testing.T) {
-	allowed := ChatAllowlist{1: {}}
-	handler := withRecover(allowed, func(tele.Context) error { panic("boom") })
-
+func TestWithRecover(t *testing.T) {
+	handler := withRecover(func(tele.Context) error { panic("boom") })
 	c := newContext(1, "")
 	if err := handler(c); err == nil {
 		t.Fatal("error = nil after panic")
 	}
-	if len(c.sent) != 1 {
-		t.Fatalf("allowed chat received %d messages after panic, want 1", len(c.sent))
-	}
-
-	blocked := newContext(2, "")
-	if err := handler(blocked); err == nil {
-		t.Fatal("error = nil after panic")
-	}
-	if len(blocked.sent) != 0 {
-		t.Fatalf("blocked chat received %d messages after panic", len(blocked.sent))
+	if len(c.api.sent) != 1 {
+		t.Fatalf("sent %d messages after panic, want 1", len(c.api.sent))
 	}
 }
 
-func TestTextHandlerSuccessAndCleanup(t *testing.T) {
-	allowed := ChatAllowlist{1: {}}
-	video := &stubVideo{videoPath: "/tmp/video.mp4", thumbPath: ""}
-	rt := router.NewRouter(&stubService{video: video})
-	c := newContext(1, "https://www.tiktok.com/@user/video/1")
+func TestTextHandlerSuccessCachesFileIDs(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4", soundPath: "/tmp/sound.mp3"}
+	svc := &stubService{video: video}
+	store := &stubStore{}
+	c := newContext(42, testVideoLink)
+	c.api.videoFileID = "new-video-id"
+	c.api.audioFileID = "new-audio-id"
 
-	if err := textHandler(rt, allowed)(c); err != nil {
+	if err := withRecover(textHandler(router.NewRouter(svc), store))(c); err != nil {
 		t.Fatal(err)
+	}
+	if svc.newVideoCalls != 1 {
+		t.Fatalf("NewVideo calls = %d, want 1", svc.newVideoCalls)
 	}
 	if !video.cleanupCalled {
 		t.Fatal("Cleanup was not called")
@@ -181,57 +219,162 @@ func TestTextHandlerSuccessAndCleanup(t *testing.T) {
 	if c.notify != 1 {
 		t.Fatalf("Notify calls = %d, want 1", c.notify)
 	}
-	if len(c.sent) != 1 {
-		t.Fatalf("sent = %d, want 1 video message", len(c.sent))
+	if len(c.api.sent) != 2 {
+		t.Fatalf("sent %d items, want video and audio", len(c.api.sent))
 	}
-	if _, ok := c.sent[0].(*tele.Video); !ok {
-		t.Fatalf("sent item has type %T, want *tele.Video", c.sent[0])
+	if _, ok := c.api.sent[0].(*tele.Video); !ok {
+		t.Fatalf("first send type = %T, want *tele.Video", c.api.sent[0])
+	}
+	if _, ok := c.api.sent[1].(*tele.Audio); !ok {
+		t.Fatalf("second send type = %T, want *tele.Audio", c.api.sent[1])
+	}
+	if store.savedKey != testCacheKey {
+		t.Fatalf("saved key = %q, want %q", store.savedKey, testCacheKey)
+	}
+	if store.savedEntry != (storage.Entry{VideoFileID: "new-video-id", AudioFileID: "new-audio-id"}) {
+		t.Fatalf("saved entry = %+v", store.savedEntry)
 	}
 }
 
-func TestTextHandlerSendsOptionalAudio(t *testing.T) {
-	allowed := ChatAllowlist{1: {}}
-	video := &stubVideo{videoPath: "/tmp/video.mp4", soundPath: "/tmp/sound.mp3"}
-	rt := router.NewRouter(&stubService{video: video})
-	c := newContext(1, "https://www.tiktok.com/@user/video/1")
+func TestTextHandlerCachesWithoutAudio(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4"}
+	svc := &stubService{video: video}
+	store := &stubStore{}
+	c := newContext(42, testVideoLink)
+	c.api.videoFileID = "only-video-id"
 
-	if err := textHandler(rt, allowed)(c); err != nil {
+	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.sent) != 2 {
-		t.Fatalf("sent = %d, want video and audio", len(c.sent))
+	if len(c.api.sent) != 1 {
+		t.Fatalf("sent %d items, want only video", len(c.api.sent))
 	}
-	if _, ok := c.sent[0].(*tele.Video); !ok {
-		t.Fatalf("first send has type %T, want *tele.Video", c.sent[0])
+	if store.savedEntry != (storage.Entry{VideoFileID: "only-video-id"}) {
+		t.Fatalf("saved entry = %+v", store.savedEntry)
 	}
-	if _, ok := c.sent[1].(*tele.Audio); !ok {
-		t.Fatalf("second send has type %T, want *tele.Audio", c.sent[1])
+}
+
+func TestTextHandlerCacheHitSkipsDownload(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4"}
+	svc := &stubService{video: video}
+	store := &stubStore{
+		found: true,
+		entry: storage.Entry{VideoFileID: "cached-video", AudioFileID: "cached-audio"},
+	}
+	c := newContext(77, testVideoLink)
+
+	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+		t.Fatal(err)
+	}
+	if svc.newVideoCalls != 0 {
+		t.Fatalf("NewVideo calls = %d, want 0 on cache hit", svc.newVideoCalls)
+	}
+	if video.cleanupCalled {
+		t.Fatal("Cleanup should not be called on cache hit")
+	}
+	if len(c.api.sent) != 2 {
+		t.Fatalf("sent %d items, want cached video and audio", len(c.api.sent))
+	}
+	sentVideo, ok := c.api.sent[0].(*tele.Video)
+	if !ok || sentVideo.FileID != "cached-video" {
+		t.Fatalf("first send = %#v, want cached video", c.api.sent[0])
+	}
+	sentAudio, ok := c.api.sent[1].(*tele.Audio)
+	if !ok || sentAudio.FileID != "cached-audio" {
+		t.Fatalf("second send = %#v, want cached audio", c.api.sent[1])
+	}
+	if store.savedKey != "" {
+		t.Fatalf("cache was unexpectedly saved on hit: %+v", store.savedEntry)
+	}
+	if len(store.getKeys) != 1 || store.getKeys[0] != testCacheKey {
+		t.Fatalf("cache lookup keys = %v", store.getKeys)
+	}
+}
+
+func TestTextHandlerStaleVideoFallsBackToDownload(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4", soundPath: "/tmp/sound.mp3"}
+	svc := &stubService{video: video}
+	store := &stubStore{
+		found: true,
+		entry: storage.Entry{VideoFileID: "stale-video", AudioFileID: "stale-audio"},
+	}
+	c := newContext(5, testVideoLink)
+	c.api.failVideoFileIDs = map[string]bool{"stale-video": true}
+	c.api.videoFileID = "fresh-video"
+	c.api.audioFileID = "fresh-audio"
+
+	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+		t.Fatal(err)
+	}
+	if svc.newVideoCalls != 1 {
+		t.Fatalf("NewVideo calls = %d, want fallback download", svc.newVideoCalls)
+	}
+	if len(store.deletedKeys) != 1 || store.deletedKeys[0] != testCacheKey {
+		t.Fatalf("deleted keys = %v", store.deletedKeys)
+	}
+	if store.savedEntry != (storage.Entry{VideoFileID: "fresh-video", AudioFileID: "fresh-audio"}) {
+		t.Fatalf("saved entry after fallback = %+v", store.savedEntry)
+	}
+	if len(c.api.sent) != 3 {
+		t.Fatalf("sent %d items, want stale attempt + fresh video + fresh audio", len(c.api.sent))
+	}
+}
+
+func TestTextHandlerStaleAudioDoesNotResendVideo(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4"}
+	svc := &stubService{video: video}
+	store := &stubStore{
+		found: true,
+		entry: storage.Entry{VideoFileID: "cached-video", AudioFileID: "stale-audio"},
+	}
+	c := newContext(5, testVideoLink)
+	c.api.failAudioFileIDs = map[string]bool{"stale-audio": true}
+
+	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+		t.Fatal(err)
+	}
+	if svc.newVideoCalls != 0 {
+		t.Fatalf("NewVideo calls = %d, want 0 (video was already sent)", svc.newVideoCalls)
+	}
+	if len(store.deletedKeys) != 1 {
+		t.Fatalf("deleted keys = %v, want stale entry removed", store.deletedKeys)
+	}
+	if len(c.api.sent) != 3 {
+		t.Fatalf("sent %d items, want cached video, failed audio attempt and notice", len(c.api.sent))
+	}
+	if _, ok := c.api.sent[0].(*tele.Video); !ok {
+		t.Fatalf("first send type = %T, want *tele.Video", c.api.sent[0])
+	}
+	if _, ok := c.api.sent[2].(string); !ok {
+		t.Fatalf("notice type = %T, want string", c.api.sent[2])
 	}
 }
 
 func TestTextHandlerCleansUpAfterDownloadError(t *testing.T) {
-	allowed := ChatAllowlist{1: {}}
 	video := &stubVideo{videoPath: "/tmp/video.mp4", downloadErr: errors.New("download failed")}
-	rt := router.NewRouter(&stubService{video: video})
-	c := newContext(1, "https://www.tiktok.com/@user/video/1")
+	svc := &stubService{video: video}
+	store := &stubStore{}
+	c := newContext(1, testVideoLink)
 
-	if err := textHandler(rt, allowed)(c); err != nil {
+	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if !video.cleanupCalled {
 		t.Fatal("Cleanup was not called after download error")
 	}
-	if len(c.sent) != 1 {
-		t.Fatalf("sent = %d, want 1 error message", len(c.sent))
+	if len(c.api.sent) != 1 {
+		t.Fatalf("sent %d items, want 1 error message", len(c.api.sent))
+	}
+	if store.savedKey != "" {
+		t.Fatalf("failed download must not be cached: %+v", store.savedEntry)
 	}
 }
 
 func TestTextHandlerRecoversPanicAndCleansUp(t *testing.T) {
-	allowed := ChatAllowlist{1: {}}
 	video := &stubVideo{videoPath: "/tmp/video.mp4", panicHTML: true}
-	rt := router.NewRouter(&stubService{video: video})
-	c := newContext(1, "https://www.tiktok.com/@user/video/1")
-	handler := withRecover(allowed, textHandler(rt, allowed))
+	svc := &stubService{video: video}
+	c := newContext(1, testVideoLink)
+	handler := withRecover(textHandler(router.NewRouter(svc), &stubStore{}))
 
 	if err := handler(c); err == nil {
 		t.Fatal("error = nil after panic")
@@ -239,7 +382,49 @@ func TestTextHandlerRecoversPanicAndCleansUp(t *testing.T) {
 	if !video.cleanupCalled {
 		t.Fatal("Cleanup was not called after panic")
 	}
-	if len(c.sent) != 1 {
-		t.Fatalf("sent = %d, want 1 panic notice", len(c.sent))
+	if len(c.api.sent) != 1 {
+		t.Fatalf("sent %d items, want 1 panic notice", len(c.api.sent))
+	}
+}
+
+func TestTextHandlerSavesOnlyAfterSuccessfulVideo(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4"}
+	svc := &stubService{video: video}
+	store := &stubStore{}
+	c := newContext(1, testVideoLink)
+	c.api.internalSendError = errors.New("telegram unavailable")
+
+	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+		t.Fatal(err)
+	}
+	if store.savedKey != "" {
+		t.Fatalf("unsent video must not be cached: %+v", store.savedEntry)
+	}
+	if !video.cleanupCalled {
+		t.Fatal("Cleanup was not called after send error")
+	}
+}
+
+func TestTextHandlerAudioFailureDoesNotCache(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4", soundPath: "/tmp/sound.mp3"}
+	svc := &stubService{video: video}
+	store := &stubStore{}
+	c := newContext(1, testVideoLink)
+	c.api.failAudioUpload = true
+
+	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+		t.Fatal(err)
+	}
+	if !video.cleanupCalled {
+		t.Fatal("Cleanup was not called after audio error")
+	}
+	if store.savedKey != "" {
+		t.Fatalf("entry must not be cached when audio failed: %+v", store.savedEntry)
+	}
+	if len(c.api.sent) != 3 {
+		t.Fatalf("sent %d items, want video, failed audio attempt and notice", len(c.api.sent))
+	}
+	if _, ok := c.api.sent[2].(string); !ok {
+		t.Fatalf("notice type = %T, want string", c.api.sent[2])
 	}
 }
