@@ -3,7 +3,11 @@ package handlers
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"download_bot/pkg/interfaces"
 	"download_bot/pkg/router"
@@ -88,13 +92,23 @@ func newContext(chatID int64, text string) *fakeContext {
 	}
 }
 
+func syncTextHandler(rt *router.Router, cache storage.Cache) tele.HandlerFunc {
+	proc := newProcessor(rt, cache)
+	return func(c tele.Context) error {
+		return proc.handleText(c, strings.TrimSpace(c.Message().Text), c.Chat().Username)
+	}
+}
+
 type stubVideo struct {
-	panicHTML     bool
-	downloadErr   error
-	videoPath     string
-	thumbPath     string
-	soundPath     string
-	cleanupCalled bool
+	panicHTML       bool
+	downloadErr     error
+	videoPath       string
+	thumbPath       string
+	soundPath       string
+	videoID         string
+	cleanupCalled   bool
+	downloadStarted chan struct{}
+	downloadRelease chan struct{}
 }
 
 func (v *stubVideo) GetServiceName() string { return "stub" }
@@ -117,8 +131,15 @@ func (v *stubVideo) GetWidth() float64         { return 10 }
 func (v *stubVideo) GetHeight() float64        { return 20 }
 func (v *stubVideo) GetVideoName() string      { return "video.mp4" }
 func (v *stubVideo) GetVideoLink() string      { return "link" }
-func (v *stubVideo) DownloadAll() error        { return v.downloadErr }
-func (v *stubVideo) Cleanup() error            { v.cleanupCalled = true; return nil }
+func (v *stubVideo) GetVideoID() string        { return v.videoID }
+func (v *stubVideo) DownloadAll() error {
+	if v.downloadStarted != nil {
+		close(v.downloadStarted)
+		<-v.downloadRelease
+	}
+	return v.downloadErr
+}
+func (v *stubVideo) Cleanup() error { v.cleanupCalled = true; return nil }
 
 type stubService struct {
 	video         *stubVideo
@@ -138,6 +159,7 @@ type stubStore struct {
 	getKeys     []string
 	savedKey    string
 	savedEntry  storage.Entry
+	savedKeys   []string
 	deletedKeys []string
 }
 
@@ -149,11 +171,15 @@ func (s *stubStore) Get(_ context.Context, link string) (storage.Entry, bool, er
 func (s *stubStore) Save(_ context.Context, link string, entry storage.Entry) error {
 	s.savedKey = link
 	s.savedEntry = entry
+	s.savedKeys = append(s.savedKeys, link)
+	s.entry = entry
+	s.found = true
 	return s.saveErr
 }
 
 func (s *stubStore) Delete(_ context.Context, link string) error {
 	s.deletedKeys = append(s.deletedKeys, link)
+	s.found = false
 	return s.deleteErr
 }
 
@@ -177,7 +203,7 @@ func TestStartHandlerPublic(t *testing.T) {
 
 func TestTextHandlerUnknownService(t *testing.T) {
 	c := newContext(999, "привет")
-	if err := textHandler(router.NewRouter(), &stubStore{})(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(), &stubStore{})(c); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.api.sent) != 1 {
@@ -207,7 +233,7 @@ func TestTextHandlerSuccessCachesFileIDs(t *testing.T) {
 	c.api.videoFileID = "new-video-id"
 	c.api.audioFileID = "new-audio-id"
 
-	if err := withRecover(textHandler(router.NewRouter(svc), store))(c); err != nil {
+	if err := withRecover(syncTextHandler(router.NewRouter(svc), store))(c); err != nil {
 		t.Fatal(err)
 	}
 	if svc.newVideoCalls != 1 {
@@ -243,7 +269,7 @@ func TestTextHandlerCachesWithoutAudio(t *testing.T) {
 	c := newContext(42, testVideoLink)
 	c.api.videoFileID = "only-video-id"
 
-	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.api.sent) != 1 {
@@ -263,7 +289,7 @@ func TestTextHandlerCacheHitSkipsDownload(t *testing.T) {
 	}
 	c := newContext(77, testVideoLink)
 
-	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if svc.newVideoCalls != 0 {
@@ -303,7 +329,7 @@ func TestTextHandlerStaleVideoFallsBackToDownload(t *testing.T) {
 	c.api.videoFileID = "fresh-video"
 	c.api.audioFileID = "fresh-audio"
 
-	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if svc.newVideoCalls != 1 {
@@ -330,7 +356,7 @@ func TestTextHandlerStaleAudioDoesNotResendVideo(t *testing.T) {
 	c := newContext(5, testVideoLink)
 	c.api.failAudioFileIDs = map[string]bool{"stale-audio": true}
 
-	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if svc.newVideoCalls != 0 {
@@ -356,7 +382,7 @@ func TestTextHandlerCleansUpAfterDownloadError(t *testing.T) {
 	store := &stubStore{}
 	c := newContext(1, testVideoLink)
 
-	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if !video.cleanupCalled {
@@ -374,7 +400,7 @@ func TestTextHandlerRecoversPanicAndCleansUp(t *testing.T) {
 	video := &stubVideo{videoPath: "/tmp/video.mp4", panicHTML: true}
 	svc := &stubService{video: video}
 	c := newContext(1, testVideoLink)
-	handler := withRecover(textHandler(router.NewRouter(svc), &stubStore{}))
+	handler := withRecover(syncTextHandler(router.NewRouter(svc), &stubStore{}))
 
 	if err := handler(c); err == nil {
 		t.Fatal("error = nil after panic")
@@ -394,7 +420,7 @@ func TestTextHandlerSavesOnlyAfterSuccessfulVideo(t *testing.T) {
 	c := newContext(1, testVideoLink)
 	c.api.internalSendError = errors.New("telegram unavailable")
 
-	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if store.savedKey != "" {
@@ -412,7 +438,7 @@ func TestTextHandlerAudioFailureDoesNotCache(t *testing.T) {
 	c := newContext(1, testVideoLink)
 	c.api.failAudioUpload = true
 
-	if err := textHandler(router.NewRouter(svc), store)(c); err != nil {
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
 	if !video.cleanupCalled {
@@ -426,5 +452,96 @@ func TestTextHandlerAudioFailureDoesNotCache(t *testing.T) {
 	}
 	if _, ok := c.api.sent[2].(string); !ok {
 		t.Fatalf("notice type = %T, want string", c.api.sent[2])
+	}
+}
+
+func TestTextHandlerCachesShortLinkUnderCanonicalAlias(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4", videoID: "7678326515695717639"}
+	svc := &stubService{video: video}
+	store := &stubStore{}
+	c := newContext(1, "https://vt.tiktok.com/ZSmptJVqf/")
+	c.api.videoFileID = "short-video-id"
+
+	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.savedKeys) != 2 {
+		t.Fatalf("saved keys = %v, want short URL and canonical id", store.savedKeys)
+	}
+	got := map[string]bool{store.savedKeys[0]: true, store.savedKeys[1]: true}
+	for _, key := range []string{"https://vt.tiktok.com/ZSmptJVqf", "tiktok:video:7678326515695717639"} {
+		if !got[key] {
+			t.Fatalf("saved keys %v do not contain %q", store.savedKeys, key)
+		}
+	}
+}
+
+func TestProcessorSingleflightCoalescesConcurrentRequests(t *testing.T) {
+	cache, err := storage.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	video := &stubVideo{
+		videoPath:       "/tmp/video.mp4",
+		downloadStarted: started,
+		downloadRelease: release,
+	}
+	svc := &stubService{video: video}
+	proc := newProcessor(router.NewRouter(svc), cache)
+
+	c1 := newContext(1, testVideoLink)
+	c1.api.videoFileID = "shared-video-id"
+	c2 := newContext(2, testVideoLink)
+
+	var wg sync.WaitGroup
+	var err1, err2 error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err1 = proc.handleText(c1, testVideoLink, "user1")
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader did not start downloading")
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err2 = proc.handleText(c2, testVideoLink, "user2")
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	if err1 != nil || err2 != nil {
+		t.Fatalf("errors = %v, %v", err1, err2)
+	}
+	if svc.newVideoCalls != 1 {
+		t.Fatalf("NewVideo calls = %d, want 1 shared download", svc.newVideoCalls)
+	}
+	if !video.cleanupCalled {
+		t.Fatal("leader did not clean up temporary files")
+	}
+
+	if len(c1.api.sent) != 1 {
+		t.Fatalf("leader sent %d items, want 1 uploaded video", len(c1.api.sent))
+	}
+	leaderVideo, ok := c1.api.sent[0].(*tele.Video)
+	if !ok || leaderVideo.FileID != "" {
+		t.Fatalf("leader send = %#v, want uploaded video from disk", c1.api.sent[0])
+	}
+
+	if len(c2.api.sent) != 1 {
+		t.Fatalf("waiter sent %d items, want 1 cached video", len(c2.api.sent))
+	}
+	waiterVideo, ok := c2.api.sent[0].(*tele.Video)
+	if !ok || waiterVideo.FileID != "shared-video-id" {
+		t.Fatalf("waiter send = %#v, want cached video with shared file_id", c2.api.sent[0])
 	}
 }

@@ -16,6 +16,7 @@ type VideoObject interface {
 	GetHeight() float64
 	GetVideoName() string
 	GetVideoLink() string
+	GetVideoID() string
 	DownloadAll() error
 	Cleanup() error
 }

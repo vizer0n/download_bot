@@ -20,7 +20,7 @@ func CacheKey(raw string) string {
 		return raw
 	}
 	if id := tiktokVideoID(u.Path); id != "" {
-		return "tiktok:video:" + id
+		return VideoCacheKey(id)
 	}
 
 	u.Scheme = "https"
@@ -28,6 +28,11 @@ func CacheKey(raw string) string {
 	u.Path = strings.TrimSuffix(u.Path, "/")
 	u.Fragment = ""
 	return u.String()
+}
+
+// VideoCacheKey returns the canonical cache key for a TikTok video id.
+func VideoCacheKey(videoID string) string {
+	return "tiktok:video:" + videoID
 }
 
 func tiktokVideoID(path string) string {

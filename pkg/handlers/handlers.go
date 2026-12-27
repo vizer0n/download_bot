@@ -2,37 +2,111 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"math"
 	"runtime/debug"
 	"strings"
 	"time"
 
+	"download_bot/pkg/dispatcher"
+	"download_bot/pkg/interfaces"
+	"download_bot/pkg/ratelimit"
 	"download_bot/pkg/router"
 	"download_bot/pkg/storage"
 
+	"golang.org/x/sync/singleflight"
 	tele "gopkg.in/telebot.v4"
 )
 
 const cacheOperationTimeout = 2 * time.Second
 
-func RegisterHandlers(bot *tele.Bot, rt *router.Router, cache storage.Cache) {
+var (
+	errFetchStage     = errors.New("handlers: fetch failed")
+	errDownloadStage  = errors.New("handlers: download failed")
+	errVideoSendStage = errors.New("handlers: video send failed")
+)
+
+type Options struct {
+	Workers         int
+	QueueSize       int
+	RateLimit       int
+	RateLimitWindow time.Duration
+}
+
+func DefaultOptions() Options {
+	return Options{
+		Workers:         3,
+		QueueSize:       100,
+		RateLimit:       5,
+		RateLimitWindow: time.Minute,
+	}
+}
+
+func (o Options) withDefaults() Options {
+	defaults := DefaultOptions()
+	if o.Workers <= 0 {
+		o.Workers = defaults.Workers
+	}
+	if o.QueueSize <= 0 {
+		o.QueueSize = defaults.QueueSize
+	}
+	if o.RateLimit <= 0 {
+		o.RateLimit = defaults.RateLimit
+	}
+	if o.RateLimitWindow <= 0 {
+		o.RateLimitWindow = defaults.RateLimitWindow
+	}
+	return o
+}
+
+type processor struct {
+	router *router.Router
+	cache  storage.Cache
+	group  singleflight.Group
+}
+
+type freshResult struct {
+	entry       storage.Entry
+	deliveredTo int64
+	audioFailed bool
+}
+
+func newProcessor(rt *router.Router, cache storage.Cache) *processor {
+	return &processor{router: rt, cache: cache}
+}
+
+// RegisterHandlers wires handlers and returns the dispatcher that must be stopped on shutdown.
+func RegisterHandlers(bot *tele.Bot, rt *router.Router, cache storage.Cache, opts Options) *dispatcher.Dispatcher {
+	opts = opts.withDefaults()
+	proc := newProcessor(rt, cache)
+	limiter := ratelimit.New(opts.RateLimit, opts.RateLimitWindow)
+	queue := dispatcher.New(opts.Workers, opts.QueueSize, func(err error) {
+		log.Printf("Ошибка фоновой обработки запроса: %v", err)
+	})
+
 	bot.Handle("/start", withRecover(startHandler()))
-	bot.Handle(tele.OnText, withRecover(textHandler(rt, cache)))
+	bot.Handle(tele.OnText, withRecover(textHandler(proc, queue, limiter)))
+	return queue
+}
+
+func runSafely(c tele.Context, fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("Паника при обработке сообщения: %v\n%s", r, debug.Stack())
+			if sendErr := c.Send("Произошла внутренняя ошибка, попробуйте позже"); sendErr != nil {
+				log.Printf("Не удалось отправить сообщение об ошибке: %v", sendErr)
+			}
+			err = fmt.Errorf("handlers: panic: %v", r)
+		}
+	}()
+	return fn()
 }
 
 func withRecover(next tele.HandlerFunc) tele.HandlerFunc {
-	return func(c tele.Context) (err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("Паника при обработке сообщения: %v\n%s", r, debug.Stack())
-				if sendErr := c.Send("Произошла внутренняя ошибка, попробуйте позже"); sendErr != nil {
-					log.Printf("Не удалось отправить сообщение об ошибке: %v", sendErr)
-				}
-				err = fmt.Errorf("handlers: panic: %v", r)
-			}
-		}()
-		return next(c)
+	return func(c tele.Context) error {
+		return runSafely(c, func() error { return next(c) })
 	}
 }
 
@@ -42,120 +116,232 @@ func startHandler() tele.HandlerFunc {
 	}
 }
 
-func textHandler(rt *router.Router, cache storage.Cache) tele.HandlerFunc {
+func rateKey(c tele.Context) int64 {
+	if message := c.Message(); message != nil && message.Sender != nil && message.Sender.ID != 0 {
+		return message.Sender.ID
+	}
+	return c.Chat().ID
+}
+
+func retrySeconds(d time.Duration) int {
+	seconds := int(math.Ceil(d.Seconds()))
+	if seconds < 1 {
+		return 1
+	}
+	return seconds
+}
+
+func textHandler(proc *processor, queue *dispatcher.Dispatcher, limiter *ratelimit.Limiter) tele.HandlerFunc {
 	return func(c tele.Context) error {
 		message := c.Message()
 		if message == nil {
 			return nil
 		}
-		user := c.Chat().Username
-		if user == "" {
-			user = fmt.Sprintf("id=%d", c.Chat().ID)
-		}
-		text := strings.TrimSpace(message.Text)
-		log.Printf("Пользователь %s отправил текст: %q", user, text)
 
-		service, err := rt.Resolve(text)
-		if err != nil {
+		chat := c.Chat()
+		text := strings.TrimSpace(message.Text)
+		user := chat.Username
+		if user == "" {
+			user = fmt.Sprintf("id=%d", chat.ID)
+		}
+
+		if limiter != nil {
+			if allowed, retryAfter := limiter.Allow(rateKey(c)); !allowed {
+				return c.Send(fmt.Sprintf(
+					"Слишком много запросов. Попробуйте через %d сек.", retrySeconds(retryAfter),
+				))
+			}
+		}
+
+		// Reject non-video messages before they take a place in the shared queue.
+		if _, err := proc.router.Resolve(text); err != nil {
 			return c.Send(err.Error())
 		}
 
-		key := storage.CacheKey(text)
-		if entry, ok := getCached(cache, key); ok {
-			videoSent, cacheErr := sendCached(c, entry)
-			if cacheErr == nil {
-				log.Printf("Видео отправлено из кэша по ключу %s", key)
-				return nil
-			}
-			log.Printf("Не удалось отправить запись кэша %s: %v", key, cacheErr)
-			deleteCached(cache, key)
-			if videoSent {
-				// The video is already delivered; do not download and send it a second time.
-				return nil
-			}
+		err := queue.Submit(chat.ID, func() error {
+			return runSafely(c, func() error {
+				return proc.handleText(c, text, user)
+			})
+		})
+		switch {
+		case errors.Is(err, dispatcher.ErrBusy):
+			return c.Send("Предыдущий запрос ещё обрабатывается. Дождитесь ответа.")
+		case errors.Is(err, dispatcher.ErrQueueFull):
+			return c.Send("Сейчас слишком много запросов. Попробуйте позже.")
+		case err != nil:
+			return err
+		default:
+			return nil
 		}
+	}
+}
 
-		video := service.NewVideo(text)
-		defer func() {
-			if err := video.Cleanup(); err != nil {
-				log.Printf("Не удалось удалить временные файлы: %v", err)
-			}
-		}()
+func (p *processor) handleText(c tele.Context, text, user string) error {
+	log.Printf("Пользователь %s отправил текст: %q", user, text)
 
-		if err := video.GetHTML(); err != nil {
-			log.Printf("Не удалось получить страницу: %v", err)
-			return c.Send("Произошла ошибка, попробуйте позже")
-		}
-		if err := video.GetVideoInfo(); err != nil {
-			log.Printf("Не удалось получить информацию о видео: %v", err)
-			return c.Send("Произошла ошибка, попробуйте позже")
-		}
+	service, err := p.router.Resolve(text)
+	if err != nil {
+		return c.Send(err.Error())
+	}
 
-		log.Print("Начата загрузка видео...")
-		if err := video.DownloadAll(); err != nil {
-			log.Printf("Не удалось скачать видео: %v", err)
-			return c.Send("Не удалось скачать видео, отправьте ссылку ещё раз")
+	key := storage.CacheKey(text)
+	if entry, ok := getCached(p.cache, key); ok {
+		videoSent, cacheErr := sendCached(c, entry)
+		if cacheErr == nil {
+			log.Printf("Видео отправлено из кэша по ключу %s", key)
+			return nil
 		}
+		log.Printf("Не удалось отправить запись кэша %s: %v", key, cacheErr)
+		deleteCached(p.cache, key)
+		if videoSent {
+			return nil
+		}
+	}
 
-		uploadVideo := &tele.Video{
-			File:      tele.FromDisk(video.GetVideoPath()),
-			Duration:  int(video.GetDuration()),
-			Width:     int(video.GetWidth()),
-			Height:    int(video.GetHeight()),
-			Streaming: true,
-			FileName:  video.GetVideoName(),
+	// Coalesce concurrent requests for the same link: one worker downloads and uploads
+	// the media, while the others receive the resulting file_id and send it themselves.
+	value, err, _ := p.group.Do(key, func() (interface{}, error) {
+		if entry, ok := getCached(p.cache, key); ok {
+			return freshResult{entry: entry}, nil
 		}
-		if thumbnailPath := video.GetThumbnailPath(); thumbnailPath != "" {
-			uploadVideo.Thumbnail = &tele.Photo{File: tele.FromDisk(thumbnailPath)}
-		}
+		return p.fresh(c, service, text, key)
+	})
+	if err != nil {
+		log.Printf("Не удалось обработать видео по ключу %s: %v", key, err)
+		return c.Send(userMessage(err))
+	}
+	result, ok := value.(freshResult)
+	if !ok {
+		return errors.New("handlers: unexpected singleflight result")
+	}
 
-		if err := c.Notify(tele.UploadingVideo); err != nil {
-			log.Printf("Не удалось отправить статус загрузки: %v", err)
-		}
-		sentVideo, err := sendMedia(c, uploadVideo)
-		if err != nil {
-			log.Printf("Не удалось отправить видео: %v", err)
-			return c.Send("Произошла ошибка при отправке видео, приносим свои извинения")
-		}
-		log.Print("Видео отправлено!")
-
-		var videoFileID, audioFileID string
-		if sentVideo != nil && sentVideo.Video != nil {
-			videoFileID = sentVideo.Video.FileID
-		}
-
-		canCache := true
-		if soundPath := video.GetSoundPath(); soundPath != "" {
-			uploadSound := &tele.Audio{
-				File:      tele.FromDisk(soundPath),
-				Duration:  int(video.GetSoundDuration()),
-				Title:     video.GetSoundTitle(),
-				Performer: video.GetSoundPerformer(),
-				FileName:  video.GetSoundName(),
-			}
-			sentAudio, sendErr := sendMedia(c, uploadSound)
-			if sendErr != nil {
-				canCache = false
-				log.Printf("Не удалось отправить звук: %v", sendErr)
-				if noticeErr := c.Send("Видео отправлено, но звук отправить не удалось"); noticeErr != nil {
-					log.Printf("Не удалось отправить уведомление об ошибке звука: %v", noticeErr)
-				}
-			} else {
-				if sentAudio != nil && sentAudio.Audio != nil {
-					audioFileID = sentAudio.Audio.FileID
-				} else {
-					canCache = false
-				}
-				log.Print("Звук отправлен!")
-			}
-		}
-
-		if canCache {
-			saveCached(cache, key, storage.Entry{VideoFileID: videoFileID, AudioFileID: audioFileID})
-		} else {
-			log.Print("Кэш не сохранён: не все медиа удалось отправить")
+	if result.deliveredTo == c.Chat().ID {
+		if result.audioFailed {
+			notifyAudioFailure(c)
 		}
 		return nil
+	}
+
+	if result.entry.VideoFileID == "" {
+		return c.Send("Произошла ошибка при отправке видео, приносим свои извинения")
+	}
+	videoSent, cacheErr := sendCached(c, result.entry)
+	if cacheErr != nil {
+		log.Printf("Не удалось отправить общий результат по ключу %s: %v", key, cacheErr)
+		deleteCached(p.cache, key)
+		if videoSent {
+			return nil
+		}
+		return c.Send("Произошла ошибка при отправке видео, приносим свои извинения")
+	}
+	log.Printf("Видео отправлено из общего результата по ключу %s", key)
+	if result.audioFailed {
+		notifyAudioFailure(c)
+	}
+	return nil
+}
+
+func (p *processor) fresh(c tele.Context, service interfaces.VideoService, text, key string) (freshResult, error) {
+	video := service.NewVideo(text)
+	defer func() {
+		if err := video.Cleanup(); err != nil {
+			log.Printf("Не удалось удалить временные файлы: %v", err)
+		}
+	}()
+
+	if err := video.GetHTML(); err != nil {
+		return freshResult{}, fmt.Errorf("%w: %v", errFetchStage, err)
+	}
+	if err := video.GetVideoInfo(); err != nil {
+		return freshResult{}, fmt.Errorf("%w: %v", errFetchStage, err)
+	}
+
+	log.Print("Начата загрузка видео...")
+	if err := video.DownloadAll(); err != nil {
+		return freshResult{}, fmt.Errorf("%w: %v", errDownloadStage, err)
+	}
+
+	uploadVideo := &tele.Video{
+		File:      tele.FromDisk(video.GetVideoPath()),
+		Duration:  int(video.GetDuration()),
+		Width:     int(video.GetWidth()),
+		Height:    int(video.GetHeight()),
+		Streaming: true,
+		FileName:  video.GetVideoName(),
+	}
+	if thumbnailPath := video.GetThumbnailPath(); thumbnailPath != "" {
+		uploadVideo.Thumbnail = &tele.Photo{File: tele.FromDisk(thumbnailPath)}
+	}
+
+	if err := c.Notify(tele.UploadingVideo); err != nil {
+		log.Printf("Не удалось отправить статус загрузки: %v", err)
+	}
+	sentVideo, err := sendMedia(c, uploadVideo)
+	if err != nil {
+		return freshResult{}, fmt.Errorf("%w: %v", errVideoSendStage, err)
+	}
+	log.Print("Видео отправлено!")
+
+	var entry storage.Entry
+	if sentVideo != nil && sentVideo.Video != nil {
+		entry.VideoFileID = sentVideo.Video.FileID
+	}
+
+	audioFailed := false
+	canCache := true
+	if soundPath := video.GetSoundPath(); soundPath != "" {
+		uploadSound := &tele.Audio{
+			File:      tele.FromDisk(soundPath),
+			Duration:  int(video.GetSoundDuration()),
+			Title:     video.GetSoundTitle(),
+			Performer: video.GetSoundPerformer(),
+			FileName:  video.GetSoundName(),
+		}
+		sentAudio, sendErr := sendMedia(c, uploadSound)
+		if sendErr != nil {
+			audioFailed = true
+			canCache = false
+			log.Printf("Не удалось отправить звук: %v", sendErr)
+		} else {
+			if sentAudio != nil && sentAudio.Audio != nil {
+				entry.AudioFileID = sentAudio.Audio.FileID
+			} else {
+				canCache = false
+			}
+			log.Print("Звук отправлен!")
+		}
+	}
+
+	if canCache {
+		saveCached(p.cache, key, entry)
+		if id := video.GetVideoID(); id != "" {
+			if canonical := storage.VideoCacheKey(id); canonical != key {
+				saveCached(p.cache, canonical, entry)
+			}
+		}
+	} else {
+		log.Print("Кэш не сохранён: не все медиа удалось отправить")
+	}
+
+	return freshResult{entry: entry, deliveredTo: c.Chat().ID, audioFailed: audioFailed}, nil
+}
+
+func userMessage(err error) string {
+	switch {
+	case errors.Is(err, errFetchStage):
+		return "Произошла ошибка, попробуйте позже"
+	case errors.Is(err, errDownloadStage):
+		return "Не удалось скачать видео, отправьте ссылку ещё раз"
+	case errors.Is(err, errVideoSendStage):
+		return "Произошла ошибка при отправке видео, приносим свои извинения"
+	default:
+		return "Произошла ошибка, попробуйте позже"
+	}
+}
+
+func notifyAudioFailure(c tele.Context) {
+	if err := c.Send("Видео отправлено, но звук отправить не удалось"); err != nil {
+		log.Printf("Не удалось отправить уведомление об ошибке звука: %v", err)
 	}
 }
 
@@ -178,9 +364,7 @@ func sendCached(c tele.Context, entry storage.Entry) (bool, error) {
 	}
 	if _, err := sendMedia(c, &tele.Audio{File: tele.File{FileID: entry.AudioFileID}}); err != nil {
 		log.Printf("Не удалось отправить звук из кэша: %v", err)
-		if noticeErr := c.Send("Видео отправлено, но звук отправить не удалось"); noticeErr != nil {
-			log.Printf("Не удалось отправить уведомление об ошибке звука: %v", noticeErr)
-		}
+		notifyAudioFailure(c)
 		return true, fmt.Errorf("send cached audio: %w", err)
 	}
 	return true, nil

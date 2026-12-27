@@ -5,6 +5,7 @@ go 1.25.6
 require (
 	github.com/joho/godotenv v1.5.1
 	golang.org/x/net v0.48.0
+	golang.org/x/sync v0.21.0
 	gopkg.in/telebot.v4 v4.0.1
 	modernc.org/sqlite v1.55.0
 )

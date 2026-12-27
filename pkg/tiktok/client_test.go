@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/net/html"
 )
@@ -272,6 +273,9 @@ func TestGetVideoInfoFullPayload(t *testing.T) {
 	if tv.videoName != "account___deleted_5__7678326515695717639.mp4" {
 		t.Errorf("videoName = %q", tv.videoName)
 	}
+	if tv.GetVideoID() != "7678326515695717639" {
+		t.Errorf("videoID = %q", tv.GetVideoID())
+	}
 	if tv.GetVideoLink() != "https://v16m.tiktokcdn-eu.com/video.mp4" {
 		t.Errorf("videoLink = %q", tv.videoLink)
 	}
@@ -441,5 +445,55 @@ func TestDownloadAllKeepsVideoWhenOptionalAssetsFail(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temporary directory still exists after Cleanup: %v", err)
+	}
+}
+
+func TestDownloadAllDownloadsAssetsConcurrently(t *testing.T) {
+	arrived := make(chan string, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/video.mp4":
+			arrived <- "video"
+			<-release
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = io.WriteString(w, "video bytes")
+		case "/music.mp3":
+			arrived <- "audio"
+			<-release
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = io.WriteString(w, "audio bytes")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	s := newTestService(t, srv)
+
+	tv := &TiktokVideo{
+		service:   s,
+		videoLink: srv.URL + "/video.mp4",
+		videoName: "user__1.mp4",
+		soundLink: srv.URL + "/music.mp3",
+		soundName: "user__1.mp3",
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- tv.DownloadAll() }()
+
+	seen := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		select {
+		case name := <-arrived:
+			seen[name] = true
+		case <-time.After(2 * time.Second):
+			t.Fatalf("assets were not requested concurrently, got %v", seen)
+		}
+	}
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("DownloadAll() error = %v", err)
+	}
+	if err := tv.Cleanup(); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
 	}
 }

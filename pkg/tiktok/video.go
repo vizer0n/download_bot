@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"download_bot/pkg/interfaces"
 
@@ -57,6 +58,7 @@ type TiktokVideo struct {
 	service     *TiktokService
 	baseURL     string
 	html        *html.Node
+	videoID     string
 	videoLink   string
 	videoName   string
 	videoPath   string
@@ -173,6 +175,7 @@ func (tv *TiktokVideo) GetVideoInfo() error {
 	}
 
 	tv.videoName = name + ".mp4"
+	tv.videoID = id
 	tv.videoLink = playAddr
 	tv.thumbLink = thumbLink
 	tv.thumbName = thumbName
@@ -211,6 +214,10 @@ func (tv *TiktokVideo) GetVideoLink() string {
 	return tv.videoLink
 }
 
+func (tv *TiktokVideo) GetVideoID() string {
+	return tv.videoID
+}
+
 func (tv *TiktokVideo) DownloadAll() error {
 	if tv.videoLink == "" || tv.videoName == "" {
 		return errors.New("tiktok: video is not resolved")
@@ -225,27 +232,53 @@ func (tv *TiktokVideo) DownloadAll() error {
 	}
 	tv.downloadDir = dir
 	tv.videoPath = filepath.Join(dir, tv.videoName)
+	tv.thumbPath = ""
+	tv.soundPath = ""
 
-	if err := tv.downloadAsset(tv.videoLink, tv.videoPath, MediaVideo); err != nil {
+	var (
+		wg                 sync.WaitGroup
+		videoErr           error
+		thumbErr, soundErr error
+		hasThumb, hasSound bool
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		videoErr = tv.downloadAsset(tv.videoLink, tv.videoPath, MediaVideo)
+	}()
+	if tv.thumbLink != "" && tv.thumbName != "" {
+		hasThumb = true
+		tv.thumbPath = filepath.Join(dir, tv.thumbName)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			thumbErr = tv.downloadAsset(tv.thumbLink, tv.thumbPath, MediaImage)
+		}()
+	}
+	if tv.soundLink != "" && tv.soundName != "" {
+		hasSound = true
+		tv.soundPath = filepath.Join(dir, tv.soundName)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			soundErr = tv.downloadAsset(tv.soundLink, tv.soundPath, MediaAudio)
+		}()
+	}
+	wg.Wait()
+
+	if videoErr != nil {
 		_ = tv.Cleanup()
-		return fmt.Errorf("tiktok: download video: %w", err)
+		return fmt.Errorf("tiktok: download video: %w", videoErr)
 	}
 	log.Printf("Видео загружено: %s", tv.videoName)
 
-	if tv.thumbLink != "" && tv.thumbName != "" {
-		tv.thumbPath = filepath.Join(dir, tv.thumbName)
-		if err := tv.downloadAsset(tv.thumbLink, tv.thumbPath, MediaImage); err != nil {
-			log.Printf("Превью не загружено, видео будет отправлено без него: %v", err)
-			tv.thumbPath = ""
-		}
+	if hasThumb && thumbErr != nil {
+		log.Printf("Превью не загружено, видео будет отправлено без него: %v", thumbErr)
+		tv.thumbPath = ""
 	}
-
-	if tv.soundLink != "" && tv.soundName != "" {
-		tv.soundPath = filepath.Join(dir, tv.soundName)
-		if err := tv.downloadAsset(tv.soundLink, tv.soundPath, MediaAudio); err != nil {
-			log.Printf("Звук не загружен, будет отправлено только видео: %v", err)
-			tv.soundPath = ""
-		}
+	if hasSound && soundErr != nil {
+		log.Printf("Звук не загружен, будет отправлено только видео: %v", soundErr)
+		tv.soundPath = ""
 	}
 	return nil
 }
