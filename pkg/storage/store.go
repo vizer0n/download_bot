@@ -88,6 +88,10 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: create alias schema: %w", err)
 	}
+	if err := store.initAdminSchema(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
 }
 
@@ -123,7 +127,12 @@ func OpenPostgres(dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: create PostgreSQL alias schema: %w", err)
 	}
-	return &Store{db: db, driver: "postgres"}, nil
+	store := &Store{db: db, driver: "postgres"}
+	if err := store.initAdminSchema(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return store, nil
 }
 
 func (s *Store) rebind(query string) string {

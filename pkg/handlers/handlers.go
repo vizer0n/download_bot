@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"math"
 	"runtime/debug"
 	"strconv"
@@ -100,7 +101,7 @@ func RegisterHandlers(bot *tele.Bot, rt *router.Router, cache storage.Cache, opt
 	proc.metrics = opts.Metrics
 	limiter := ratelimit.New(opts.RateLimit, opts.RateLimitWindow)
 	queue := dispatcher.New(opts.Workers, opts.QueueSize, func(err error) {
-		log.Printf("Ошибка фоновой обработки запроса: %v", err)
+		slog.Error("handler_worker_error", "err", err)
 	})
 
 	bot.Handle("/start", withRecover(startHandler()))
@@ -111,9 +112,9 @@ func RegisterHandlers(bot *tele.Bot, rt *router.Router, cache storage.Cache, opt
 func runSafely(c tele.Context, fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("Паника при обработке сообщения: %v\n%s", r, debug.Stack())
+			slog.Error("handler_panic", "panic", r, "stack", string(debug.Stack()))
 			if sendErr := c.Send("Произошла внутренняя ошибка, попробуйте позже"); sendErr != nil {
-				log.Printf("Не удалось отправить сообщение об ошибке: %v", sendErr)
+				slog.Error("handler_error_notice_failed", "err", sendErr)
 			}
 			err = fmt.Errorf("handlers: panic: %v", r)
 		}
@@ -244,7 +245,7 @@ func (p *processor) handleText(c tele.Context, text, user string) error {
 		return p.freshOrWait(c, service, text, key)
 	})
 	if err != nil {
-		log.Printf("Не удалось обработать видео по ключу %s: %v", key, err)
+		slog.Error("video_processing_failed", "key", key, "err", err)
 		return c.Send(userMessage(err))
 	}
 	result, ok := value.(freshResult)
@@ -264,7 +265,7 @@ func (p *processor) handleText(c tele.Context, text, user string) error {
 	}
 	videoSent, cacheErr := sendCached(c, result.entry)
 	if cacheErr != nil {
-		log.Printf("Не удалось отправить общий результат по ключу %s: %v", key, cacheErr)
+		slog.Error("shared_result_send_failed", "key", key, "err", cacheErr)
 		deleteCached(p.cache, key)
 		if videoSent {
 			return nil
@@ -286,7 +287,7 @@ func (p *processor) tryLock(namespace, id string) (func(), bool) {
 	defer cancel()
 	release, acquired, err := p.locker.TryLock(ctx, namespace, id)
 	if err != nil {
-		log.Printf("Не удалось взять распределённую блокировку %s/%s: %v", namespace, id, err)
+		slog.Error("distributed_lock_failed", "namespace", namespace, "id", id, "err", err)
 		return func() {}, true
 	}
 	if !acquired {
@@ -329,7 +330,7 @@ func (p *processor) fresh(c tele.Context, service interfaces.VideoService, text,
 	video := service.NewVideo(text)
 	defer func() {
 		if err := video.Cleanup(); err != nil {
-			log.Printf("Не удалось удалить временные файлы: %v", err)
+			slog.Error("temp_cleanup_failed", "err", err)
 		}
 	}()
 
@@ -385,7 +386,7 @@ func (p *processor) fresh(c tele.Context, service interfaces.VideoService, text,
 		if sendErr != nil {
 			audioFailed = true
 			canCache = false
-			log.Printf("Не удалось отправить звук: %v", sendErr)
+			slog.Error("audio_send_failed", "err", sendErr)
 		} else {
 			if sentAudio != nil && sentAudio.Audio != nil {
 				entry.AudioFileID = sentAudio.Audio.FileID
@@ -427,7 +428,7 @@ func userMessage(err error) string {
 
 func notifyAudioFailure(c tele.Context) {
 	if err := c.Send("Видео отправлено, но звук отправить не удалось"); err != nil {
-		log.Printf("Не удалось отправить уведомление об ошибке звука: %v", err)
+		slog.Error("audio_failure_notice_failed", "err", err)
 	}
 }
 
@@ -464,7 +465,7 @@ func getCached(cache storage.Cache, key string) (storage.Entry, bool) {
 	defer cancel()
 	entry, ok, err := cache.Get(ctx, key)
 	if err != nil {
-		log.Printf("Не удалось прочитать кэш для %s: %v", key, err)
+		slog.Error("cache_read_failed", "key", key, "err", err)
 		return storage.Entry{}, false
 	}
 	return entry, ok
@@ -480,7 +481,7 @@ func saveCached(cache storage.Cache, key string, entry storage.Entry) {
 	ctx, cancel := context.WithTimeout(context.Background(), cacheOperationTimeout)
 	defer cancel()
 	if err := cache.Save(ctx, key, entry); err != nil {
-		log.Printf("Не удалось сохранить видео в кэш: %v", err)
+		slog.Error("cache_save_failed", "key", key, "err", err)
 		return
 	}
 	log.Printf("Видео и file_id сообщений сохранены в кэш: %s", key)
@@ -493,7 +494,7 @@ func saveAliasCached(cache storage.Cache, alias, target string) {
 	ctx, cancel := context.WithTimeout(context.Background(), cacheOperationTimeout)
 	defer cancel()
 	if err := cache.SaveAlias(ctx, alias, target); err != nil {
-		log.Printf("Не удалось сохранить алиас кэша %s -> %s: %v", alias, target, err)
+		slog.Error("cache_alias_save_failed", "alias", alias, "target", target, "err", err)
 		return
 	}
 	log.Printf("Сохранён алиас кэша: %s -> %s", alias, target)
@@ -506,6 +507,6 @@ func deleteCached(cache storage.Cache, key string) {
 	ctx, cancel := context.WithTimeout(context.Background(), cacheOperationTimeout)
 	defer cancel()
 	if err := cache.Delete(ctx, key); err != nil {
-		log.Printf("Не удалось удалить устаревшую запись кэша %s: %v", key, err)
+		slog.Error("cache_delete_failed", "key", key, "err", err)
 	}
 }

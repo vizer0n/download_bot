@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strconv"
@@ -12,7 +13,9 @@ import (
 	"syscall"
 	"time"
 
+	"download_bot/pkg/admin"
 	hd "download_bot/pkg/handlers"
+	"download_bot/pkg/logging"
 	"download_bot/pkg/metrics"
 	rt "download_bot/pkg/router"
 	"download_bot/pkg/storage"
@@ -39,6 +42,9 @@ type config struct {
 	CacheTTL             time.Duration
 	CacheCleanupInterval time.Duration
 	HandlerOptions       hd.Options
+	AdminIDs             map[int64]struct{}
+	AlertChatID          int64
+	AlertThreadID        int
 }
 
 func envIntAtLeast(name string, fallback, minimum int) (int, error) {
@@ -49,6 +55,18 @@ func envIntAtLeast(name string, fallback, minimum int) (int, error) {
 	value, err := strconv.Atoi(raw)
 	if err != nil || value < minimum {
 		return 0, fmt.Errorf("%s must be an integer >= %d, got %q", name, minimum, raw)
+	}
+	return value, nil
+}
+
+func envInt64(name string, fallback int64) (int64, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer, got %q", name, raw)
 	}
 	return value, nil
 }
@@ -135,6 +153,20 @@ func loadConfig() (config, error) {
 	}
 	cfg.CacheTTL = time.Duration(ttlDays) * 24 * time.Hour
 	cfg.CacheCleanupInterval = time.Duration(cleanupMinutes) * time.Minute
+
+	adminIDs, err := admin.ParseAdminIDs(os.Getenv("ADMIN_IDS"))
+	if err != nil {
+		return cfg, err
+	}
+	cfg.AdminIDs = adminIDs
+	if cfg.AlertChatID, err = envInt64("ALERT_CHAT_ID", 0); err != nil {
+		return cfg, err
+	}
+	alertThreadID, err := envInt64("ALERT_THREAD_ID", 0)
+	if err != nil || alertThreadID < 0 {
+		return cfg, fmt.Errorf("ALERT_THREAD_ID must be a non-negative integer: %q", os.Getenv("ALERT_THREAD_ID"))
+	}
+	cfg.AlertThreadID = int(alertThreadID)
 	return cfg, nil
 }
 
@@ -240,6 +272,32 @@ func main() {
 		log.Fatal(err)
 	}
 
+	alertChatID := cfg.AlertChatID
+	if alertChatID == 0 {
+		for id := range cfg.AdminIDs {
+			alertChatID = id
+			break
+		}
+	}
+	var alertFunc logging.AlertFunc
+	if alertChatID != 0 {
+		alertFunc = func(ctx context.Context, text string) error {
+			var opts []interface{}
+			if cfg.AlertThreadID != 0 {
+				opts = append(opts, &tele.Topic{ThreadID: cfg.AlertThreadID})
+			}
+			_, err := bot.Send(&tele.Chat{ID: alertChatID}, text, opts...)
+			return err
+		}
+	}
+	alertHandler := logging.NewAlertHandler(
+		slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}),
+		store,
+		alertFunc,
+	)
+	slog.SetDefault(slog.New(alertHandler))
+	defer alertHandler.Flush()
+
 	if cfg.WebhookURL != "" {
 		webhook := pref.Poller.(*tele.Webhook)
 		if err := bot.SetWebhook(webhook); err != nil {
@@ -253,6 +311,12 @@ func main() {
 		}
 		log.Print("Режим long polling")
 	}
+
+	adminService := admin.New(bot, store, admin.Config{AdminIDs: cfg.AdminIDs})
+	defer adminService.Close()
+	bot.Use(adminService.Middleware())
+	adminService.Register(bot)
+	log.Printf("Админы: %d; алерты: chat %d, thread %d", len(cfg.AdminIDs), alertChatID, cfg.AlertThreadID)
 
 	queue := hd.RegisterHandlers(bot, appRouter, store, cfg.HandlerOptions)
 	defer queue.Stop()
@@ -279,7 +343,9 @@ func main() {
 		bot.Stop()
 		<-done
 		queue.Stop()
+		adminService.Close()
 		cancelApp()
+		alertHandler.Flush()
 		log.Print("Бот остановлен")
 	case <-done:
 		log.Print("Бот остановлен")

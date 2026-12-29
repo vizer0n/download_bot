@@ -70,6 +70,33 @@ func TestPostgresIntegration(t *testing.T) {
 		t.Fatalf("canonical row remained after Delete(alias): ok=%v err=%v", ok, err)
 	}
 
+	testUserID := int64(1000000000) + suffix%1000000000
+	if err := store.TouchUser(ctx, testUserID, "pg_test_user", false); err != nil {
+		t.Fatalf("TouchUser() error = %v", err)
+	}
+	stats, err := store.GetUserStats(ctx, time.Now())
+	if err != nil || stats.Total == 0 {
+		t.Fatalf("GetUserStats() = %+v, err=%v", stats, err)
+	}
+	broadcastID, err := store.CreateBroadcast(ctx, testUserID, "pg broadcast", testUserID, 77)
+	if err != nil {
+		t.Fatalf("CreateBroadcast() error = %v", err)
+	}
+	if err := store.UpdateBroadcastProgress(ctx, broadcastID, 3, 1); err != nil {
+		t.Fatalf("UpdateBroadcastProgress() error = %v", err)
+	}
+	broadcast, err := store.GetBroadcast(ctx, broadcastID)
+	if err != nil || broadcast.SentCount != 3 || broadcast.FailedCount != 1 {
+		t.Fatalf("GetBroadcast() = %+v, err=%v", broadcast, err)
+	}
+	if err := store.InsertBotLog(ctx, "ERROR", "pg_test_error", `{"test":true}`); err != nil {
+		t.Fatalf("InsertBotLog() error = %v", err)
+	}
+	logs, err := store.RecentBotLogs(ctx, "ERROR", 10)
+	if err != nil || len(logs) == 0 || logs[0].Event != "pg_test_error" {
+		t.Fatalf("RecentBotLogs() = %+v, err=%v", logs, err)
+	}
+
 	lockID := fmt.Sprintf("%d", suffix)
 	release, acquired, err := store.TryLock(ctx, "test-chat", lockID)
 	if err != nil || !acquired {
