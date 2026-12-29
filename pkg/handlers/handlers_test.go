@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"download_bot/pkg/interfaces"
+	"download_bot/pkg/metrics"
 	"download_bot/pkg/router"
 	"download_bot/pkg/storage"
+	tt "download_bot/pkg/tiktok"
 
 	tele "gopkg.in/telebot.v4"
 )
@@ -151,16 +153,22 @@ func (s *stubService) NewVideo(string) interfaces.VideoObject { s.newVideoCalls+
 func (s *stubService) Match(string) bool                      { return true }
 
 type stubStore struct {
-	entry       storage.Entry
-	found       bool
-	getErr      error
-	saveErr     error
-	deleteErr   error
-	getKeys     []string
-	savedKey    string
-	savedEntry  storage.Entry
-	savedKeys   []string
-	deletedKeys []string
+	entry        storage.Entry
+	found        bool
+	getErr       error
+	saveErr      error
+	deleteErr    error
+	getKeys      []string
+	savedKey     string
+	savedEntry   storage.Entry
+	savedKeys    []string
+	savedAliases []aliasRecord
+	deletedKeys  []string
+}
+
+type aliasRecord struct {
+	alias  string
+	target string
 }
 
 func (s *stubStore) Get(_ context.Context, link string) (storage.Entry, bool, error) {
@@ -175,6 +183,11 @@ func (s *stubStore) Save(_ context.Context, link string, entry storage.Entry) er
 	s.entry = entry
 	s.found = true
 	return s.saveErr
+}
+
+func (s *stubStore) SaveAlias(_ context.Context, alias, target string) error {
+	s.savedAliases = append(s.savedAliases, aliasRecord{alias: alias, target: target})
+	return nil
 }
 
 func (s *stubStore) Delete(_ context.Context, link string) error {
@@ -465,14 +478,92 @@ func TestTextHandlerCachesShortLinkUnderCanonicalAlias(t *testing.T) {
 	if err := syncTextHandler(router.NewRouter(svc), store)(c); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.savedKeys) != 2 {
-		t.Fatalf("saved keys = %v, want short URL and canonical id", store.savedKeys)
+	if len(store.savedKeys) != 1 || store.savedKeys[0] != "tiktok:video:7678326515695717639" {
+		t.Fatalf("saved cache keys = %v, want only the canonical key", store.savedKeys)
 	}
-	got := map[string]bool{store.savedKeys[0]: true, store.savedKeys[1]: true}
-	for _, key := range []string{"https://vt.tiktok.com/ZSmptJVqf", "tiktok:video:7678326515695717639"} {
-		if !got[key] {
-			t.Fatalf("saved keys %v do not contain %q", store.savedKeys, key)
+	if len(store.savedAliases) != 1 {
+		t.Fatalf("saved aliases = %v, want one alias", store.savedAliases)
+	}
+	if store.savedAliases[0] != (aliasRecord{alias: "https://vt.tiktok.com/ZSmptJVqf", target: "tiktok:video:7678326515695717639"}) {
+		t.Fatalf("saved alias = %+v", store.savedAliases[0])
+	}
+}
+
+func TestNormalizeInputDuplicateLinks(t *testing.T) {
+	svc := tt.NewTiktokClient()
+	rt := router.NewRouter(svc)
+	wantKey := storage.CacheKey(testVideoLink)
+
+	for _, text := range []string{
+		testVideoLink + " " + testVideoLink,
+		testVideoLink + "\n" + testVideoLink,
+		testVideoLink + testVideoLink,
+	} {
+		gotSvc, normalized, err := normalizeInput(rt, text)
+		if err != nil {
+			t.Fatalf("normalizeInput(%q) error = %v", text, err)
 		}
+		if gotSvc.GetName() != "tiktok" {
+			t.Fatalf("normalizeInput(%q) service = %q", text, gotSvc.GetName())
+		}
+		if storage.CacheKey(normalized) != wantKey {
+			t.Fatalf("normalizeInput(%q) = %q, key %q, want key %q", text, normalized, storage.CacheKey(normalized), wantKey)
+		}
+	}
+
+	const shortLink = "https://vt.tiktok.com/ZStFqam62"
+	_, normalized, err := normalizeInput(rt, shortLink+shortLink)
+	if err != nil {
+		t.Fatalf("duplicate short link error = %v", err)
+	}
+	if storage.CacheKey(normalized) != storage.CacheKey(shortLink) {
+		t.Fatalf("duplicate short link normalized to %q", normalized)
+	}
+
+	other := "https://www.tiktok.com/@account._.deleted_5/video/7000000000000000000"
+	if _, _, err := normalizeInput(rt, testVideoLink+" "+other); !errors.Is(err, errMultipleLinks) {
+		t.Fatalf("different links error = %v, want errMultipleLinks", err)
+	}
+	if _, _, err := normalizeInput(rt, "привет"); err == nil {
+		t.Fatal("normalizeInput() for non-link error = nil")
+	}
+}
+
+func TestTextHandlerDuplicateLinkUsesCache(t *testing.T) {
+	cache, err := storage.Open(filepath.Join(t.TempDir(), "cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	video := &stubVideo{videoPath: "/tmp/video.mp4", videoID: "7678326515695717639"}
+	svc := &stubService{video: video}
+	proc := newProcessor(router.NewRouter(svc), cache)
+
+	const shortLink = "https://vt.tiktok.com/ZStFqam62"
+	first := newContext(1, shortLink)
+	first.api.videoFileID = "dup-video-id"
+	if err := proc.handleText(first, shortLink, "user1"); err != nil {
+		t.Fatal(err)
+	}
+	if svc.newVideoCalls != 1 {
+		t.Fatalf("NewVideo calls after first request = %d, want 1", svc.newVideoCalls)
+	}
+
+	duplicated := shortLink + shortLink
+	second := newContext(2, duplicated)
+	if err := proc.handleText(second, duplicated, "user2"); err != nil {
+		t.Fatal(err)
+	}
+	if svc.newVideoCalls != 1 {
+		t.Fatalf("duplicated link triggered a new download, NewVideo calls = %d", svc.newVideoCalls)
+	}
+	if len(second.api.sent) != 1 {
+		t.Fatalf("second request sent %d items, want one cached video", len(second.api.sent))
+	}
+	sent, ok := second.api.sent[0].(*tele.Video)
+	if !ok || sent.FileID != "dup-video-id" {
+		t.Fatalf("second send = %#v, want cached video", second.api.sent[0])
 	}
 }
 
@@ -543,5 +634,54 @@ func TestProcessorSingleflightCoalescesConcurrentRequests(t *testing.T) {
 	waiterVideo, ok := c2.api.sent[0].(*tele.Video)
 	if !ok || waiterVideo.FileID != "shared-video-id" {
 		t.Fatalf("waiter send = %#v, want cached video with shared file_id", c2.api.sent[0])
+	}
+}
+
+func TestProcessorMetricsForMissAndHit(t *testing.T) {
+	video := &stubVideo{videoPath: "/tmp/video.mp4"}
+	svc := &stubService{video: video}
+	store := &stubStore{}
+	proc := newProcessor(router.NewRouter(svc), store)
+	proc.metrics = metrics.New()
+
+	first := newContext(1, testVideoLink)
+	first.api.videoFileID = "metric-video-id"
+	if err := proc.handleText(first, testVideoLink, "user1"); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	proc.metrics.WritePrometheus(&output)
+	for _, want := range []string{
+		"bot_cache_misses_total 1",
+		"bot_cache_hits_total 0",
+		"bot_fresh_downloads_total 1",
+		"bot_requests_processed_total 1",
+	} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("metrics after miss do not contain %q:\n%s", want, output.String())
+		}
+	}
+
+	second := newContext(2, testVideoLink)
+	if err := proc.handleText(second, testVideoLink, "user2"); err != nil {
+		t.Fatal(err)
+	}
+	output.Reset()
+	proc.metrics.WritePrometheus(&output)
+	for _, want := range []string{
+		"bot_cache_misses_total 1",
+		"bot_cache_hits_total 1",
+		"bot_fresh_downloads_total 1",
+		"bot_requests_processed_total 2",
+	} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("metrics after hit do not contain %q:\n%s", want, output.String())
+		}
+	}
+	if len(second.api.sent) != 1 {
+		t.Fatalf("second request sent %d items, want cached video", len(second.api.sent))
+	}
+	if sent, ok := second.api.sent[0].(*tele.Video); !ok || sent.FileID != "metric-video-id" {
+		t.Fatalf("second send = %#v, want cached file_id", second.api.sent[0])
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	hd "download_bot/pkg/handlers"
+	"download_bot/pkg/metrics"
 	rt "download_bot/pkg/router"
 	"download_bot/pkg/storage"
 	tt "download_bot/pkg/tiktok"
@@ -20,88 +22,245 @@ import (
 	tele "gopkg.in/telebot.v4"
 )
 
-const defaultDBPath = "download_bot.db"
+const (
+	defaultDBPath      = "download_bot.db"
+	defaultMetricsAddr = "127.0.0.1:9090"
+)
 
-func envPositiveInt(name string, fallback int) (int, error) {
+type config struct {
+	Token                string
+	DBDriver             string
+	DBPath               string
+	DatabaseURL          string
+	MetricsAddr          string
+	WebhookURL           string
+	WebhookListen        string
+	WebhookSecret        string
+	CacheTTL             time.Duration
+	CacheCleanupInterval time.Duration
+	HandlerOptions       hd.Options
+}
+
+func envIntAtLeast(name string, fallback, minimum int) (int, error) {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
 		return fallback, nil
 	}
 	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		return 0, fmt.Errorf("%s must be a positive integer, got %q", name, raw)
+	if err != nil || value < minimum {
+		return 0, fmt.Errorf("%s must be an integer >= %d, got %q", name, minimum, raw)
 	}
 	return value, nil
 }
 
-func loadConfig() (string, string, hd.Options, error) {
+func loadConfig() (config, error) {
 	// Variables already present in the environment take precedence over .env.
 	_ = godotenv.Load()
 
-	token := os.Getenv("TOKEN")
-	if token == "" {
-		return "", "", hd.Options{}, errors.New("TOKEN is not set")
+	var cfg config
+	cfg.Token = os.Getenv("TOKEN")
+	if cfg.Token == "" {
+		return cfg, errors.New("TOKEN is not set")
 	}
 
-	dbPath := strings.TrimSpace(os.Getenv("DB_PATH"))
-	if dbPath == "" {
-		dbPath = defaultDBPath
+	cfg.DBPath = strings.TrimSpace(os.Getenv("DB_PATH"))
+	if cfg.DBPath == "" {
+		cfg.DBPath = defaultDBPath
+	}
+	cfg.DatabaseURL = strings.TrimSpace(os.Getenv("DATABASE_URL"))
+	cfg.DBDriver = strings.ToLower(strings.TrimSpace(os.Getenv("DB_DRIVER")))
+	if cfg.DBDriver == "" {
+		if cfg.DatabaseURL != "" {
+			cfg.DBDriver = "postgres"
+		} else {
+			cfg.DBDriver = "sqlite"
+		}
+	}
+	switch cfg.DBDriver {
+	case "sqlite":
+	case "postgres", "postgresql":
+		if cfg.DatabaseURL == "" {
+			return cfg, errors.New("DATABASE_URL is required for DB_DRIVER=postgres")
+		}
+	default:
+		return cfg, fmt.Errorf("unsupported DB_DRIVER %q (want sqlite or postgres)", cfg.DBDriver)
+	}
+
+	if raw, ok := os.LookupEnv("METRICS_ADDR"); ok {
+		raw = strings.TrimSpace(raw)
+		switch strings.ToLower(raw) {
+		case "", "off", "none":
+			cfg.MetricsAddr = ""
+		default:
+			cfg.MetricsAddr = raw
+		}
+	} else {
+		cfg.MetricsAddr = defaultMetricsAddr
+	}
+
+	cfg.WebhookURL = strings.TrimSpace(os.Getenv("WEBHOOK_URL"))
+	if cfg.WebhookURL != "" {
+		cfg.WebhookListen = strings.TrimSpace(os.Getenv("WEBHOOK_LISTEN"))
+		if cfg.WebhookListen == "" {
+			cfg.WebhookListen = "127.0.0.1:8080"
+		}
+		cfg.WebhookSecret = os.Getenv("WEBHOOK_SECRET")
 	}
 
 	opts := hd.DefaultOptions()
 	var err error
-	if opts.Workers, err = envPositiveInt("BOT_WORKERS", opts.Workers); err != nil {
-		return "", "", hd.Options{}, err
+	if opts.Workers, err = envIntAtLeast("BOT_WORKERS", opts.Workers, 1); err != nil {
+		return cfg, err
 	}
-	if opts.QueueSize, err = envPositiveInt("BOT_QUEUE_SIZE", opts.QueueSize); err != nil {
-		return "", "", hd.Options{}, err
+	if opts.QueueSize, err = envIntAtLeast("BOT_QUEUE_SIZE", opts.QueueSize, 1); err != nil {
+		return cfg, err
 	}
-	if opts.RateLimit, err = envPositiveInt("RATE_LIMIT_MAX", opts.RateLimit); err != nil {
-		return "", "", hd.Options{}, err
+	if opts.RateLimit, err = envIntAtLeast("RATE_LIMIT_MAX", opts.RateLimit, 1); err != nil {
+		return cfg, err
 	}
-	windowSeconds, err := envPositiveInt("RATE_LIMIT_WINDOW_SECONDS", int(opts.RateLimitWindow/time.Second))
+	windowSeconds, err := envIntAtLeast("RATE_LIMIT_WINDOW_SECONDS", int(opts.RateLimitWindow/time.Second), 1)
 	if err != nil {
-		return "", "", hd.Options{}, err
+		return cfg, err
 	}
 	opts.RateLimitWindow = time.Duration(windowSeconds) * time.Second
+	cfg.HandlerOptions = opts
 
-	return token, dbPath, opts, nil
+	ttlDays, err := envIntAtLeast("CACHE_TTL_DAYS", 30, 0)
+	if err != nil {
+		return cfg, err
+	}
+	cleanupMinutes, err := envIntAtLeast("CACHE_CLEANUP_INTERVAL_MINUTES", 60, 0)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.CacheTTL = time.Duration(ttlDays) * 24 * time.Hour
+	cfg.CacheCleanupInterval = time.Duration(cleanupMinutes) * time.Minute
+	return cfg, nil
+}
+
+func openStore(cfg config) (*storage.Store, error) {
+	switch cfg.DBDriver {
+	case "postgres", "postgresql":
+		return storage.OpenPostgres(cfg.DatabaseURL)
+	default:
+		return storage.Open(cfg.DBPath)
+	}
+}
+
+func newPoller(cfg config) tele.Poller {
+	if cfg.WebhookURL != "" {
+		return &tele.Webhook{
+			Listen:         cfg.WebhookListen,
+			Endpoint:       &tele.WebhookEndpoint{PublicURL: cfg.WebhookURL},
+			SecretToken:    cfg.WebhookSecret,
+			MaxConnections: 40,
+		}
+	}
+	return &tele.LongPoller{Timeout: 10 * time.Second}
+}
+
+func runCacheCleanup(ctx context.Context, store *storage.Store, ttl, interval time.Duration) {
+	if ttl <= 0 || interval <= 0 {
+		return
+	}
+	cleanup := func() {
+		cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		deleted, err := store.DeleteOlderThan(cleanupCtx, time.Now().Add(-ttl))
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("Ошибка очистки кэша: %v", err)
+			}
+			return
+		}
+		if deleted > 0 {
+			log.Printf("Из кэша удалено старых записей: %d", deleted)
+		}
+	}
+
+	cleanup()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cleanup()
+		}
+	}
 }
 
 func main() {
-	token, dbPath, opts, err := loadConfig()
+	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	store, err := storage.Open(dbPath)
+	store, err := openStore(cfg)
 	if err != nil {
-		log.Fatalf("Не удалось открыть базу данных %s: %v", dbPath, err)
+		log.Fatalf("Не удалось открыть хранилище: %v", err)
 	}
 	defer func() {
 		if err := store.Close(); err != nil {
-			log.Printf("Не удалось закрыть базу данных: %v", err)
+			log.Printf("Не удалось закрыть хранилище: %v", err)
 		}
 	}()
+
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+
+	m := metrics.New()
+	cfg.HandlerOptions.Metrics = m
+	if cfg.MetricsAddr != "" {
+		go func() {
+			if err := metrics.Serve(appCtx, cfg.MetricsAddr, m); err != nil {
+				log.Printf("HTTP-сервер метрик остановлен с ошибкой: %v", err)
+			}
+		}()
+		log.Printf("Метрики: http://%s/metrics", cfg.MetricsAddr)
+	}
+	if cfg.CacheTTL > 0 && cfg.CacheCleanupInterval > 0 {
+		go runCacheCleanup(appCtx, store, cfg.CacheTTL, cfg.CacheCleanupInterval)
+		log.Printf("Очистка кэша: TTL %s, интервал %s", cfg.CacheTTL, cfg.CacheCleanupInterval)
+	}
 
 	tiktok := tt.NewTiktokClient()
 	appRouter := rt.NewRouter(tiktok)
 
 	pref := tele.Settings{
-		Token:  token,
-		Poller: &tele.LongPoller{Timeout: 10 * time.Second},
+		Token:  cfg.Token,
+		Poller: newPoller(cfg),
+		OnError: func(err error, _ tele.Context) {
+			log.Printf("Ошибка telebot: %v", err)
+		},
 	}
 	bot, err := tele.NewBot(pref)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	queue := hd.RegisterHandlers(bot, appRouter, store, opts)
+	if cfg.WebhookURL != "" {
+		webhook := pref.Poller.(*tele.Webhook)
+		if err := bot.SetWebhook(webhook); err != nil {
+			log.Fatalf("Не удалось установить webhook: %v", err)
+		}
+		webhook.IgnoreSetWebhook = true
+		log.Printf("Режим webhook: %s (локальный адрес %s)", cfg.WebhookURL, cfg.WebhookListen)
+	} else {
+		if err := bot.RemoveWebhook(false); err != nil {
+			log.Printf("Не удалось удалить старый webhook: %v", err)
+		}
+		log.Print("Режим long polling")
+	}
+
+	queue := hd.RegisterHandlers(bot, appRouter, store, cfg.HandlerOptions)
 	defer queue.Stop()
 
 	log.Printf(
-		"База данных кэша: %s; воркеры: %d; размер очереди: %d; лимит: %d запросов за %s",
-		dbPath, opts.Workers, opts.QueueSize, opts.RateLimit, opts.RateLimitWindow,
+		"Хранилище: %s (%s); воркеры: %d; размер очереди: %d; лимит: %d запросов за %s",
+		cfg.DBPath, cfg.DBDriver, cfg.HandlerOptions.Workers, cfg.HandlerOptions.QueueSize,
+		cfg.HandlerOptions.RateLimit, cfg.HandlerOptions.RateLimitWindow,
 	)
 
 	done := make(chan struct{})
@@ -120,6 +279,7 @@ func main() {
 		bot.Stop()
 		<-done
 		queue.Stop()
+		cancelApp()
 		log.Print("Бот остановлен")
 	case <-done:
 		log.Print("Бот остановлен")

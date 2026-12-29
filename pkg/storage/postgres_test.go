@@ -1,0 +1,92 @@
+package storage
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestPostgresIntegration(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_POSTGRES_DSN to run PostgreSQL integration tests")
+	}
+	store, err := OpenPostgres(dsn)
+	if err != nil {
+		t.Fatalf("OpenPostgres() error = %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+
+	suffix := time.Now().UnixNano()
+	oldLink := fmt.Sprintf("test:postgres:%d:old", suffix)
+	freshLink := fmt.Sprintf("test:postgres:%d:fresh", suffix)
+	defer func() {
+		_ = store.Delete(ctx, oldLink)
+		_ = store.Delete(ctx, freshLink)
+	}()
+
+	for _, link := range []string{oldLink, freshLink} {
+		if err := store.Save(ctx, link, Entry{VideoFileID: "video-" + link, AudioFileID: "audio-" + link}); err != nil {
+			t.Fatalf("Save() error = %v", err)
+		}
+	}
+	entry, ok, err := store.Get(ctx, freshLink)
+	if err != nil || !ok || entry.VideoFileID != "video-"+freshLink {
+		t.Fatalf("Get() = %+v, %v, %v", entry, ok, err)
+	}
+
+	now := time.Now()
+	query := store.rebind(`UPDATE tiktok_video_cache SET updated_at = ? WHERE link = ?`)
+	if _, err := store.db.ExecContext(ctx, query, now.Add(-48*time.Hour).Unix(), oldLink); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := store.DeleteOlderThan(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("DeleteOlderThan() error = %v", err)
+	}
+	if deleted < 1 {
+		t.Fatalf("deleted = %d, want at least our old entry", deleted)
+	}
+	if _, ok, err := store.Get(ctx, oldLink); err != nil || ok {
+		t.Fatalf("old entry still exists: ok=%v err=%v", ok, err)
+	}
+
+	aliasLink := freshLink + ":alias"
+	defer func() { _ = store.Delete(ctx, aliasLink) }()
+	if err := store.SaveAlias(ctx, aliasLink, freshLink); err != nil {
+		t.Fatalf("SaveAlias() error = %v", err)
+	}
+	aliased, ok, err := store.Get(ctx, aliasLink)
+	if err != nil || !ok || aliased.VideoFileID != "video-"+freshLink {
+		t.Fatalf("Get(alias) = %+v, %v, %v", aliased, ok, err)
+	}
+	if err := store.Delete(ctx, aliasLink); err != nil {
+		t.Fatalf("Delete(alias) error = %v", err)
+	}
+	if _, ok, err := store.Get(ctx, freshLink); err != nil || ok {
+		t.Fatalf("canonical row remained after Delete(alias): ok=%v err=%v", ok, err)
+	}
+
+	lockID := fmt.Sprintf("%d", suffix)
+	release, acquired, err := store.TryLock(ctx, "test-chat", lockID)
+	if err != nil || !acquired {
+		t.Fatalf("first TryLock() = acquired %v, err %v", acquired, err)
+	}
+	releaseOther, acquiredOther, err := store.TryLock(ctx, "test-chat", lockID)
+	if err != nil {
+		t.Fatalf("second TryLock() error = %v", err)
+	}
+	if acquiredOther {
+		releaseOther()
+		t.Fatal("second TryLock() acquired the same key while first lock is held")
+	}
+	release()
+	releaseAgain, acquiredAgain, err := store.TryLock(ctx, "test-chat", lockID)
+	if err != nil || !acquiredAgain {
+		t.Fatalf("TryLock() after release = acquired %v, err %v", acquiredAgain, err)
+	}
+	releaseAgain()
+}

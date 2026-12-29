@@ -7,11 +7,13 @@ import (
 	"log"
 	"math"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
 	"download_bot/pkg/dispatcher"
 	"download_bot/pkg/interfaces"
+	"download_bot/pkg/metrics"
 	"download_bot/pkg/ratelimit"
 	"download_bot/pkg/router"
 	"download_bot/pkg/storage"
@@ -20,7 +22,11 @@ import (
 	tele "gopkg.in/telebot.v4"
 )
 
-const cacheOperationTimeout = 2 * time.Second
+const (
+	cacheOperationTimeout = 2 * time.Second
+	lockOperationTimeout  = 3 * time.Second
+	linkWaitTimeout       = 10 * time.Minute
+)
 
 var (
 	errFetchStage     = errors.New("handlers: fetch failed")
@@ -33,6 +39,7 @@ type Options struct {
 	QueueSize       int
 	RateLimit       int
 	RateLimitWindow time.Duration
+	Metrics         *metrics.Metrics
 }
 
 func DefaultOptions() Options {
@@ -62,9 +69,11 @@ func (o Options) withDefaults() Options {
 }
 
 type processor struct {
-	router *router.Router
-	cache  storage.Cache
-	group  singleflight.Group
+	router  *router.Router
+	cache   storage.Cache
+	locker  storage.Locker
+	metrics *metrics.Metrics
+	group   singleflight.Group
 }
 
 type freshResult struct {
@@ -74,13 +83,21 @@ type freshResult struct {
 }
 
 func newProcessor(rt *router.Router, cache storage.Cache) *processor {
-	return &processor{router: rt, cache: cache}
+	p := &processor{router: rt, cache: cache}
+	if locker, ok := cache.(storage.Locker); ok {
+		p.locker = locker
+	}
+	return p
 }
 
 // RegisterHandlers wires handlers and returns the dispatcher that must be stopped on shutdown.
 func RegisterHandlers(bot *tele.Bot, rt *router.Router, cache storage.Cache, opts Options) *dispatcher.Dispatcher {
 	opts = opts.withDefaults()
 	proc := newProcessor(rt, cache)
+	if opts.Metrics == nil {
+		opts.Metrics = metrics.New()
+	}
+	proc.metrics = opts.Metrics
 	limiter := ratelimit.New(opts.RateLimit, opts.RateLimitWindow)
 	queue := dispatcher.New(opts.Workers, opts.QueueSize, func(err error) {
 		log.Printf("Ошибка фоновой обработки запроса: %v", err)
@@ -147,6 +164,7 @@ func textHandler(proc *processor, queue *dispatcher.Dispatcher, limiter *ratelim
 
 		if limiter != nil {
 			if allowed, retryAfter := limiter.Allow(rateKey(c)); !allowed {
+				proc.metrics.RateLimited()
 				return c.Send(fmt.Sprintf(
 					"Слишком много запросов. Попробуйте через %d сек.", retrySeconds(retryAfter),
 				))
@@ -154,19 +172,31 @@ func textHandler(proc *processor, queue *dispatcher.Dispatcher, limiter *ratelim
 		}
 
 		// Reject non-video messages before they take a place in the shared queue.
-		if _, err := proc.router.Resolve(text); err != nil {
+		if _, _, err := normalizeInput(proc.router, text); err != nil {
 			return c.Send(err.Error())
 		}
 
+		releaseChat, acquired := proc.tryLock("chat", strconv.FormatInt(chat.ID, 10))
+		if !acquired {
+			proc.metrics.QueueBusy()
+			return c.Send("Предыдущий запрос ещё обрабатывается. Дождитесь ответа.")
+		}
+
 		err := queue.Submit(chat.ID, func() error {
+			defer releaseChat()
 			return runSafely(c, func() error {
 				return proc.handleText(c, text, user)
 			})
 		})
+		if err != nil {
+			releaseChat()
+		}
 		switch {
 		case errors.Is(err, dispatcher.ErrBusy):
+			proc.metrics.QueueBusy()
 			return c.Send("Предыдущий запрос ещё обрабатывается. Дождитесь ответа.")
 		case errors.Is(err, dispatcher.ErrQueueFull):
+			proc.metrics.QueueFull()
 			return c.Send("Сейчас слишком много запросов. Попробуйте позже.")
 		case err != nil:
 			return err
@@ -177,26 +207,33 @@ func textHandler(proc *processor, queue *dispatcher.Dispatcher, limiter *ratelim
 }
 
 func (p *processor) handleText(c tele.Context, text, user string) error {
+	started := time.Now()
+	defer func() { p.metrics.ObserveRequest(time.Since(started)) }()
+
 	log.Printf("Пользователь %s отправил текст: %q", user, text)
 
-	service, err := p.router.Resolve(text)
+	service, normalized, err := normalizeInput(p.router, text)
 	if err != nil {
 		return c.Send(err.Error())
 	}
+	text = normalized
 
 	key := storage.CacheKey(text)
 	if entry, ok := getCached(p.cache, key); ok {
 		videoSent, cacheErr := sendCached(c, entry)
 		if cacheErr == nil {
+			p.metrics.CacheHit()
 			log.Printf("Видео отправлено из кэша по ключу %s", key)
 			return nil
 		}
 		log.Printf("Не удалось отправить запись кэша %s: %v", key, cacheErr)
 		deleteCached(p.cache, key)
 		if videoSent {
+			p.metrics.CacheHit()
 			return nil
 		}
 	}
+	p.metrics.CacheMiss()
 
 	// Coalesce concurrent requests for the same link: one worker downloads and uploads
 	// the media, while the others receive the resulting file_id and send it themselves.
@@ -204,7 +241,7 @@ func (p *processor) handleText(c tele.Context, text, user string) error {
 		if entry, ok := getCached(p.cache, key); ok {
 			return freshResult{entry: entry}, nil
 		}
-		return p.fresh(c, service, text, key)
+		return p.freshOrWait(c, service, text, key)
 	})
 	if err != nil {
 		log.Printf("Не удалось обработать видео по ключу %s: %v", key, err)
@@ -241,7 +278,54 @@ func (p *processor) handleText(c tele.Context, text, user string) error {
 	return nil
 }
 
-func (p *processor) fresh(c tele.Context, service interfaces.VideoService, text, key string) (freshResult, error) {
+func (p *processor) tryLock(namespace, id string) (func(), bool) {
+	if p.locker == nil {
+		return func() {}, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), lockOperationTimeout)
+	defer cancel()
+	release, acquired, err := p.locker.TryLock(ctx, namespace, id)
+	if err != nil {
+		log.Printf("Не удалось взять распределённую блокировку %s/%s: %v", namespace, id, err)
+		return func() {}, true
+	}
+	if !acquired {
+		return nil, false
+	}
+	if release == nil {
+		release = func() {}
+	}
+	return release, true
+}
+
+// freshOrWait serializes downloads of one link across instances. The first
+// instance with the PostgreSQL advisory lock downloads and uploads the video;
+// the others wait for the cache row and send it using file_id.
+func (p *processor) freshOrWait(c tele.Context, service interfaces.VideoService, text, key string) (freshResult, error) {
+	deadline := time.Now().Add(linkWaitTimeout)
+	for {
+		if entry, ok := getCached(p.cache, key); ok {
+			return freshResult{entry: entry}, nil
+		}
+		release, acquired := p.tryLock("link", key)
+		if acquired {
+			defer release()
+			if entry, ok := getCached(p.cache, key); ok {
+				return freshResult{entry: entry}, nil
+			}
+			return p.fresh(c, service, text, key)
+		}
+		if time.Now().After(deadline) {
+			return freshResult{}, errors.New("handlers: timed out waiting for video from another instance")
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func (p *processor) fresh(c tele.Context, service interfaces.VideoService, text, key string) (result freshResult, err error) {
+	started := time.Now()
+	defer func() { p.metrics.ObserveFresh(time.Since(started), err) }()
+
 	video := service.NewVideo(text)
 	defer func() {
 		if err := video.Cleanup(); err != nil {
@@ -313,11 +397,13 @@ func (p *processor) fresh(c tele.Context, service interfaces.VideoService, text,
 	}
 
 	if canCache {
-		saveCached(p.cache, key, entry)
+		canonical := key
 		if id := video.GetVideoID(); id != "" {
-			if canonical := storage.VideoCacheKey(id); canonical != key {
-				saveCached(p.cache, canonical, entry)
-			}
+			canonical = storage.VideoCacheKey(id)
+		}
+		saveCached(p.cache, canonical, entry)
+		if canonical != key {
+			saveAliasCached(p.cache, key, canonical)
 		}
 	} else {
 		log.Print("Кэш не сохранён: не все медиа удалось отправить")
@@ -398,6 +484,19 @@ func saveCached(cache storage.Cache, key string, entry storage.Entry) {
 		return
 	}
 	log.Printf("Видео и file_id сообщений сохранены в кэш: %s", key)
+}
+
+func saveAliasCached(cache storage.Cache, alias, target string) {
+	if cache == nil || alias == "" || alias == target {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cacheOperationTimeout)
+	defer cancel()
+	if err := cache.SaveAlias(ctx, alias, target); err != nil {
+		log.Printf("Не удалось сохранить алиас кэша %s -> %s: %v", alias, target, err)
+		return
+	}
+	log.Printf("Сохранён алиас кэша: %s -> %s", alias, target)
 }
 
 func deleteCached(cache storage.Cache, key string) {
