@@ -94,6 +94,11 @@ func TestBroadcastLifecycle(t *testing.T) {
 	if err := store.UpdateBroadcastStatus(ctx, id, "running"); err != nil {
 		t.Fatal(err)
 	}
+	for _, status := range []string{"running", "cancelled"} {
+		if err := store.UpdateBroadcastStatus(ctx, id, status); err != ErrNotFound {
+			t.Errorf("running -> %s: got %v, want rejected transition", status, err)
+		}
+	}
 	if err := store.UpdateBroadcastProgress(ctx, id, 10, 2); err != nil {
 		t.Fatal(err)
 	}

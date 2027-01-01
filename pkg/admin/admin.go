@@ -26,19 +26,23 @@ type Config struct {
 	BroadcastInterval time.Duration
 }
 
-// ParseAdminIDs parses a comma, semicolon or whitespace separated list of Telegram IDs.
-func ParseAdminIDs(value string) (map[int64]struct{}, error) {
+// ParseAdminIDs returns the set of positive user IDs and the first alert recipient.
+func ParseAdminIDs(value string) (map[int64]struct{}, int64, error) {
+	var first int64
 	ids := make(map[int64]struct{})
 	for _, part := range strings.FieldsFunc(value, func(r rune) bool {
 		return r == ',' || r == ';' || unicode.IsSpace(r)
 	}) {
 		id, err := strconv.ParseInt(part, 10, 64)
-		if err != nil || id == 0 {
-			return nil, fmt.Errorf("admin: invalid admin id %q", part)
+		if err != nil || id <= 0 {
+			return nil, 0, fmt.Errorf("admin: invalid admin id %q", part)
+		}
+		if first == 0 {
+			first = id
 		}
 		ids[id] = struct{}{}
 	}
-	return ids, nil
+	return ids, first, nil
 }
 
 type Service struct {
@@ -86,6 +90,12 @@ func (s *Service) isAdmin(id int64) bool {
 	return ok
 }
 
+func (s *Service) privateAdmin(c tele.Context) bool {
+	sender, chat := c.Sender(), c.Chat()
+	return sender != nil && !sender.IsBot && chat != nil && chat.Type == tele.ChatPrivate &&
+		chat.ID == sender.ID && s.isAdmin(sender.ID)
+}
+
 func (s *Service) getState(id int64) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -110,19 +120,19 @@ func (s *Service) clearState(id int64) {
 // admin who is currently in the awaiting_broadcast state.
 func (s *Service) Middleware() tele.MiddlewareFunc {
 	return func(next tele.HandlerFunc) tele.HandlerFunc {
-		return func(c tele.Context) error {
+		return withRecover(func(c tele.Context) error {
 			s.trackUser(c)
 			if consumed, err := s.consumeBroadcastContent(c); consumed || err != nil {
 				return err
 			}
 			return next(c)
-		}
+		})
 	}
 }
 
 func (s *Service) trackUser(c tele.Context) {
 	sender := c.Sender()
-	if sender == nil || sender.IsBot {
+	if sender == nil || sender.IsBot || c.Chat() == nil || c.Chat().Type != tele.ChatPrivate {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -135,16 +145,21 @@ func (s *Service) trackUser(c tele.Context) {
 func (s *Service) consumeBroadcastContent(c tele.Context) (bool, error) {
 	message := c.Message()
 	sender := c.Sender()
-	if message == nil || sender == nil || !s.isAdmin(sender.ID) {
+	if message == nil || c.Callback() != nil || !s.privateAdmin(c) {
 		return false, nil
 	}
-	if s.getState(sender.ID) != stateAwaitingBroadcast {
+	s.mu.Lock()
+	awaiting := s.states[sender.ID] == stateAwaitingBroadcast
+	if awaiting {
+		delete(s.states, sender.ID)
+	}
+	s.mu.Unlock()
+	if !awaiting {
 		return false, nil
 	}
 
 	trimmed := strings.TrimSpace(message.Text)
 	if strings.HasPrefix(trimmed, "/") {
-		s.clearState(sender.ID)
 		if strings.HasPrefix(trimmed, "/cancel") {
 			return true, c.Send("Создание рассылки отменено.")
 		}
@@ -157,6 +172,9 @@ func (s *Service) consumeBroadcastContent(c tele.Context) (bool, error) {
 func (s *Service) Register(bot *tele.Bot) {
 	bot.Handle("/admin", withRecover(s.handleAdminCommand))
 	bot.Handle(tele.OnCallback, withRecover(s.handleCallback))
+	// Telebot runs middleware only for registered endpoints.
+	bot.Handle(tele.OnMedia, func(tele.Context) error { return nil })
+	bot.Handle("/cancel", func(tele.Context) error { return nil })
 }
 
 func withRecover(next tele.HandlerFunc) tele.HandlerFunc {

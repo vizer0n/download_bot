@@ -1,5 +1,35 @@
+# Local configuration and secrets
 .env
-downloads
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Downloaded media, logs and database files
+/downloads/
 *.db
-*.db-shm
-*.db-wal
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.dump
+*.log
+bot_logs_errors.csv
+/.pgtest-*/
+
+# Builds, profiling and test output
+/bin/
+/app
+/download_bot
+*.exe
+*.test
+*.prof
+coverage.out
+coverage.html
+
+# Local editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

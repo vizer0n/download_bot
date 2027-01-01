@@ -37,7 +37,7 @@ func (a *fakeAPI) Send(_ tele.Recipient, what interface{}, _ ...interface{}) (*t
 			return nil, a.internalSendError
 		}
 		if a.failVideoFileIDs[media.FileID] {
-			return nil, errors.New("invalid video file_id")
+			return nil, tele.ErrWrongFileID
 		}
 		fileID := a.videoFileID
 		if fileID == "" {
@@ -52,7 +52,7 @@ func (a *fakeAPI) Send(_ tele.Recipient, what interface{}, _ ...interface{}) (*t
 			return nil, errors.New("audio upload failed")
 		}
 		if a.failAudioFileIDs[media.FileID] {
-			return nil, errors.New("invalid audio file_id")
+			return nil, tele.ErrWrongFileIDLength
 		}
 		fileID := a.audioFileID
 		if fileID == "" {
@@ -94,10 +94,18 @@ func newContext(chatID int64, text string) *fakeContext {
 	}
 }
 
+func (p *processor) handleText(c tele.Context, text string) error {
+	service, link, err := normalizeInput(p.router, text)
+	if err != nil {
+		return c.Send(err.Error())
+	}
+	return p.handleVideo(c, service, link)
+}
+
 func syncTextHandler(rt *router.Router, cache storage.Cache) tele.HandlerFunc {
 	proc := newProcessor(rt, cache)
 	return func(c tele.Context) error {
-		return proc.handleText(c, strings.TrimSpace(c.Message().Text), c.Chat().Username)
+		return proc.handleText(c, strings.TrimSpace(c.Message().Text))
 	}
 }
 
@@ -543,16 +551,16 @@ func TestTextHandlerDuplicateLinkUsesCache(t *testing.T) {
 	const shortLink = "https://vt.tiktok.com/ZStFqam62"
 	first := newContext(1, shortLink)
 	first.api.videoFileID = "dup-video-id"
-	if err := proc.handleText(first, shortLink, "user1"); err != nil {
+	if err := proc.handleText(first, shortLink); err != nil {
 		t.Fatal(err)
 	}
 	if svc.newVideoCalls != 1 {
 		t.Fatalf("NewVideo calls after first request = %d, want 1", svc.newVideoCalls)
 	}
 
-	duplicated := shortLink + shortLink
+	duplicated := shortLink + "?source=one" + shortLink + "?source=two"
 	second := newContext(2, duplicated)
-	if err := proc.handleText(second, duplicated, "user2"); err != nil {
+	if err := proc.handleText(second, duplicated); err != nil {
 		t.Fatal(err)
 	}
 	if svc.newVideoCalls != 1 {
@@ -593,7 +601,7 @@ func TestProcessorSingleflightCoalescesConcurrentRequests(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		err1 = proc.handleText(c1, testVideoLink, "user1")
+		err1 = proc.handleText(c1, testVideoLink)
 	}()
 	select {
 	case <-started:
@@ -604,7 +612,7 @@ func TestProcessorSingleflightCoalescesConcurrentRequests(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		err2 = proc.handleText(c2, testVideoLink, "user2")
+		err2 = proc.handleText(c2, testVideoLink)
 	}()
 	time.Sleep(100 * time.Millisecond)
 	close(release)
@@ -646,7 +654,7 @@ func TestProcessorMetricsForMissAndHit(t *testing.T) {
 
 	first := newContext(1, testVideoLink)
 	first.api.videoFileID = "metric-video-id"
-	if err := proc.handleText(first, testVideoLink, "user1"); err != nil {
+	if err := proc.handleText(first, testVideoLink); err != nil {
 		t.Fatal(err)
 	}
 	var output strings.Builder
@@ -663,7 +671,7 @@ func TestProcessorMetricsForMissAndHit(t *testing.T) {
 	}
 
 	second := newContext(2, testVideoLink)
-	if err := proc.handleText(second, testVideoLink, "user2"); err != nil {
+	if err := proc.handleText(second, testVideoLink); err != nil {
 		t.Fatal(err)
 	}
 	output.Reset()
@@ -683,5 +691,18 @@ func TestProcessorMetricsForMissAndHit(t *testing.T) {
 	}
 	if sent, ok := second.api.sent[0].(*tele.Video); !ok || sent.FileID != "metric-video-id" {
 		t.Fatalf("second send = %#v, want cached file_id", second.api.sent[0])
+	}
+}
+
+func TestTransientTelegramFailurePreservesCache(t *testing.T) {
+	for _, failure := range []error{errors.New("timeout"), &tele.Error{Code: 403, Description: "blocked"}, &tele.Error{Code: 429, Description: "retry later"}} {
+		svc := &stubService{}
+		cache := &stubStore{found: true, entry: storage.Entry{VideoFileID: "good"}}
+		c := newContext(1, testVideoLink)
+		c.api.internalSendError = failure
+		err := syncTextHandler(router.NewRouter(svc), cache)(c)
+		if !errors.Is(err, failure) || !cache.found || svc.newVideoCalls != 0 {
+			t.Errorf("failure=%v err=%v cache=%v downloads=%d", failure, err, cache.found, svc.newVideoCalls)
+		}
 	}
 }

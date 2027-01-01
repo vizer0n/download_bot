@@ -18,7 +18,7 @@ import (
 
 func (s *Service) handleAdminCommand(c tele.Context) error {
 	sender := c.Sender()
-	if sender == nil || !s.isAdmin(sender.ID) {
+	if !s.privateAdmin(c) {
 		return c.Send("⛔ Доступ запрещён.")
 	}
 	s.clearState(sender.ID)
@@ -35,12 +35,13 @@ func (s *Service) handleCallback(c tele.Context) error {
 		_ = c.Respond()
 		return nil
 	}
-	if !s.isAdmin(callback.Sender.ID) {
+	if !s.privateAdmin(c) {
 		ack(c, "⛔ Доступ запрещён.", true)
 		return nil
 	}
 
 	data := callback.Data
+	s.clearState(callback.Sender.ID)
 	switch {
 	case data == callbackPrefix+"menu":
 		ack(c, "", false)
@@ -59,7 +60,6 @@ func (s *Service) handleCallback(c tele.Context) error {
 		ack(c, "", false)
 		return s.startBroadcastInput(c)
 	case data == callbackPrefix+"bc:newcancel":
-		s.clearState(callback.Sender.ID)
 		ack(c, "Создание рассылки отменено.", false)
 		text, markup := mainMenu()
 		return editScreen(c, text, markup)

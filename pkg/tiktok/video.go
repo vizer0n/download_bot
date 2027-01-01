@@ -270,7 +270,7 @@ func (tv *TiktokVideo) DownloadAll() error {
 		_ = tv.Cleanup()
 		return fmt.Errorf("tiktok: download video: %w", videoErr)
 	}
-	log.Printf("Видео загружено: %s", tv.videoName)
+	log.Print("Видео загружено")
 
 	if hasThumb && thumbErr != nil {
 		log.Printf("Превью не загружено, видео будет отправлено без него: %v", thumbErr)

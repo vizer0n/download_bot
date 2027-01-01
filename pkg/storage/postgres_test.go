@@ -2,10 +2,14 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func TestPostgresIntegration(t *testing.T) {
@@ -13,7 +17,30 @@ func TestPostgresIntegration(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set TEST_POSTGRES_DSN to run PostgreSQL integration tests")
 	}
-	store, err := OpenPostgres(dsn)
+	// TTL cleanup deletes every old row in scope. Use a unique schema so that
+	// tests cannot touch tables in the connection's default search path.
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal("invalid TEST_POSTGRES_DSN")
+	}
+	schemaName := fmt.Sprintf("download_bot_test_%d", time.Now().UnixNano())
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE SCHEMA " + schemaName); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := db.Exec("DROP SCHEMA " + schemaName + " CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}()
+	cfg.RuntimeParams["search_path"] = schemaName
+	isolated := stdlib.RegisterConnConfig(cfg)
+	defer stdlib.UnregisterConnConfig(isolated)
+	store, err := OpenPostgres(isolated)
 	if err != nil {
 		t.Fatalf("OpenPostgres() error = %v", err)
 	}

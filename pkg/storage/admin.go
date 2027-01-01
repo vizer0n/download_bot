@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS bot_logs (
 func (s *Store) initAdminSchema(ctx context.Context) error {
 	statements := []string{
 		usersSchema,
+		`CREATE INDEX IF NOT EXISTS idx_aliases_link ON tiktok_video_aliases(link)`,
+		`CREATE INDEX IF NOT EXISTS idx_cache_updated ON tiktok_video_cache(updated_at)`,
 		broadcastsSchema(s.driver),
 		botLogsSchema(s.driver),
 		`CREATE INDEX IF NOT EXISTS idx_users_last_active ON users(last_active_at)`,
@@ -246,12 +248,24 @@ func (s *Store) GetBroadcast(ctx context.Context, id int64) (Broadcast, error) {
 }
 
 func (s *Store) UpdateBroadcastStatus(ctx context.Context, id int64, status string) error {
-	_, err := s.db.ExecContext(ctx, s.rebind(`
-		UPDATE broadcasts SET status = ?, updated_at = ? WHERE id = ?`),
-		status, time.Now().Unix(), id,
+	// Only one concurrent start/cancel may claim a draft, even across instances.
+	previous := "draft"
+	if status == "done" || status == "interrupted" {
+		previous = "running"
+	} else if status != "running" && status != "cancelled" {
+		return fmt.Errorf("storage: unknown broadcast status %q", status)
+	}
+	result, err := s.db.ExecContext(ctx, s.rebind(`
+        UPDATE broadcasts SET status = ?, updated_at = ? WHERE id = ? AND status = ?`),
+		status, time.Now().Unix(), id, previous,
 	)
 	if err != nil {
 		return fmt.Errorf("storage: update broadcast status: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return err
+	} else if changed != 1 {
+		return ErrNotFound
 	}
 	return nil
 }

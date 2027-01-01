@@ -158,11 +158,6 @@ func textHandler(proc *processor, queue *dispatcher.Dispatcher, limiter *ratelim
 
 		chat := c.Chat()
 		text := strings.TrimSpace(message.Text)
-		user := chat.Username
-		if user == "" {
-			user = fmt.Sprintf("id=%d", chat.ID)
-		}
-
 		if limiter != nil {
 			if allowed, retryAfter := limiter.Allow(rateKey(c)); !allowed {
 				proc.metrics.RateLimited()
@@ -173,25 +168,23 @@ func textHandler(proc *processor, queue *dispatcher.Dispatcher, limiter *ratelim
 		}
 
 		// Reject non-video messages before they take a place in the shared queue.
-		if _, _, err := normalizeInput(proc.router, text); err != nil {
+		service, link, err := normalizeInput(proc.router, text)
+		if err != nil {
 			return c.Send(err.Error())
 		}
 
-		releaseChat, acquired := proc.tryLock("chat", strconv.FormatInt(chat.ID, 10))
-		if !acquired {
-			proc.metrics.QueueBusy()
-			return c.Send("Предыдущий запрос ещё обрабатывается. Дождитесь ответа.")
-		}
-
-		err := queue.Submit(chat.ID, func() error {
-			defer releaseChat()
+		err = queue.Submit(chat.ID, func() error {
 			return runSafely(c, func() error {
-				return proc.handleText(c, text, user)
+				// A queued job must not hold a PostgreSQL connection.
+				releaseChat, acquired := proc.tryLock("chat", strconv.FormatInt(chat.ID, 10))
+				if !acquired {
+					proc.metrics.QueueBusy()
+					return c.Send("Предыдущий запрос ещё обрабатывается. Дождитесь ответа.")
+				}
+				defer releaseChat()
+				return proc.handleVideo(c, service, link)
 			})
 		})
-		if err != nil {
-			releaseChat()
-		}
 		switch {
 		case errors.Is(err, dispatcher.ErrBusy):
 			proc.metrics.QueueBusy()
@@ -207,27 +200,25 @@ func textHandler(proc *processor, queue *dispatcher.Dispatcher, limiter *ratelim
 	}
 }
 
-func (p *processor) handleText(c tele.Context, text, user string) error {
+func (p *processor) handleVideo(c tele.Context, service interfaces.VideoService, text string) error {
 	started := time.Now()
 	defer func() { p.metrics.ObserveRequest(time.Since(started)) }()
-
-	log.Printf("Пользователь %s отправил текст: %q", user, text)
-
-	service, normalized, err := normalizeInput(p.router, text)
-	if err != nil {
-		return c.Send(err.Error())
-	}
-	text = normalized
 
 	key := storage.CacheKey(text)
 	if entry, ok := getCached(p.cache, key); ok {
 		videoSent, cacheErr := sendCached(c, entry)
 		if cacheErr == nil {
 			p.metrics.CacheHit()
-			log.Printf("Видео отправлено из кэша по ключу %s", key)
+			log.Print("Видео отправлено из кэша")
 			return nil
 		}
-		log.Printf("Не удалось отправить запись кэша %s: %v", key, cacheErr)
+		log.Printf("Не удалось отправить запись кэша: %v", cacheErr)
+		if !invalidFileID(cacheErr) {
+			if videoSent {
+				return nil
+			}
+			return cacheErr
+		}
 		deleteCached(p.cache, key)
 		if videoSent {
 			p.metrics.CacheHit()
@@ -239,9 +230,6 @@ func (p *processor) handleText(c tele.Context, text, user string) error {
 	// Coalesce concurrent requests for the same link: one worker downloads and uploads
 	// the media, while the others receive the resulting file_id and send it themselves.
 	value, err, _ := p.group.Do(key, func() (interface{}, error) {
-		if entry, ok := getCached(p.cache, key); ok {
-			return freshResult{entry: entry}, nil
-		}
 		return p.freshOrWait(c, service, text, key)
 	})
 	if err != nil {
@@ -266,13 +254,15 @@ func (p *processor) handleText(c tele.Context, text, user string) error {
 	videoSent, cacheErr := sendCached(c, result.entry)
 	if cacheErr != nil {
 		slog.Error("shared_result_send_failed", "key", key, "err", cacheErr)
-		deleteCached(p.cache, key)
+		if invalidFileID(cacheErr) {
+			deleteCached(p.cache, key)
+		}
 		if videoSent {
 			return nil
 		}
 		return c.Send("Произошла ошибка при отправке видео, приносим свои извинения")
 	}
-	log.Printf("Видео отправлено из общего результата по ключу %s", key)
+	log.Print("Видео отправлено из общего результата")
 	if result.audioFailed {
 		notifyAudioFailure(c)
 	}
@@ -305,9 +295,6 @@ func (p *processor) tryLock(namespace, id string) (func(), bool) {
 func (p *processor) freshOrWait(c tele.Context, service interfaces.VideoService, text, key string) (freshResult, error) {
 	deadline := time.Now().Add(linkWaitTimeout)
 	for {
-		if entry, ok := getCached(p.cache, key); ok {
-			return freshResult{entry: entry}, nil
-		}
 		release, acquired := p.tryLock("link", key)
 		if acquired {
 			defer release()
@@ -315,6 +302,9 @@ func (p *processor) freshOrWait(c tele.Context, service interfaces.VideoService,
 				return freshResult{entry: entry}, nil
 			}
 			return p.fresh(c, service, text, key)
+		}
+		if entry, ok := getCached(p.cache, key); ok {
+			return freshResult{entry: entry}, nil
 		}
 		if time.Now().After(deadline) {
 			return freshResult{}, errors.New("handlers: timed out waiting for video from another instance")
@@ -441,6 +431,20 @@ func sendMedia(c tele.Context, what interface{}) (*tele.Message, error) {
 	return c.Bot().Send(c.Recipient(), what, opts...)
 }
 
+// Only invalidate shared media when Telegram rejects the file identifier.
+// Flood limits, chat permissions and network failures are unrelated to the cache.
+func invalidFileID(err error) bool {
+	var apiErr *tele.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != 400 {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Description)
+	return strings.Contains(msg, "wrong file identifier") ||
+		strings.Contains(msg, "wrong remote file id") ||
+		strings.Contains(msg, "file_reference_expired") ||
+		strings.Contains(msg, "file_id_invalid")
+}
+
 // sendCached reports whether the video itself was delivered before an error occurred.
 func sendCached(c tele.Context, entry storage.Entry) (bool, error) {
 	if _, err := sendMedia(c, &tele.Video{File: tele.File{FileID: entry.VideoFileID}}); err != nil {
@@ -484,7 +488,7 @@ func saveCached(cache storage.Cache, key string, entry storage.Entry) {
 		slog.Error("cache_save_failed", "key", key, "err", err)
 		return
 	}
-	log.Printf("Видео и file_id сообщений сохранены в кэш: %s", key)
+	log.Print("Медиа сохранены в кэш")
 }
 
 func saveAliasCached(cache storage.Cache, alias, target string) {
@@ -497,7 +501,7 @@ func saveAliasCached(cache storage.Cache, alias, target string) {
 		slog.Error("cache_alias_save_failed", "alias", alias, "target", target, "err", err)
 		return
 	}
-	log.Printf("Сохранён алиас кэша: %s -> %s", alias, target)
+	log.Print("Сохранён алиас кэша")
 }
 
 func deleteCached(cache storage.Cache, key string) {

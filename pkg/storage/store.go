@@ -155,29 +155,12 @@ func (s *Store) rebind(query string) string {
 }
 
 func (s *Store) Get(ctx context.Context, link string) (Entry, bool, error) {
-	entry, ok, err := s.getDirect(ctx, link)
-	if err != nil || ok {
-		return entry, ok, err
-	}
-
-	var target string
-	err = s.db.QueryRowContext(ctx, s.rebind(
-		`SELECT link FROM tiktok_video_aliases WHERE alias = ?`), link,
-	).Scan(&target)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return Entry{}, false, nil
-	case err != nil:
-		return Entry{}, false, fmt.Errorf("storage: read cache alias: %w", err)
-	default:
-		return s.getDirect(ctx, target)
-	}
-}
-
-func (s *Store) getDirect(ctx context.Context, link string) (Entry, bool, error) {
+	// Prefer a direct hit, otherwise follow a short link in the same round trip.
 	var entry Entry
-	err := s.db.QueryRowContext(ctx, s.rebind(
-		`SELECT video_file_id, audio_file_id FROM tiktok_video_cache WHERE link = ?`), link,
+	err := s.db.QueryRowContext(ctx, s.rebind(`
+        SELECT video_file_id, audio_file_id FROM tiktok_video_cache
+        WHERE link = ? OR link = (SELECT link FROM tiktok_video_aliases WHERE alias = ?)
+        ORDER BY CASE WHEN link = ? THEN 0 ELSE 1 END LIMIT 1`), link, link, link,
 	).Scan(&entry.VideoFileID, &entry.AudioFileID)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -73,10 +75,13 @@ func envInt64(name string, fallback int64) (int64, error) {
 
 func loadConfig() (config, error) {
 	// Variables already present in the environment take precedence over .env.
-	_ = godotenv.Load()
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Parser errors may contain the offending line, including credentials.
+		return config{}, errors.New("cannot read .env: check permissions and syntax")
+	}
 
 	var cfg config
-	cfg.Token = os.Getenv("TOKEN")
+	cfg.Token = strings.TrimSpace(os.Getenv("TOKEN"))
 	if cfg.Token == "" {
 		return cfg, errors.New("TOKEN is not set")
 	}
@@ -123,6 +128,9 @@ func loadConfig() (config, error) {
 			cfg.WebhookListen = "127.0.0.1:8080"
 		}
 		cfg.WebhookSecret = os.Getenv("WEBHOOK_SECRET")
+		if err := validateWebhook(cfg.WebhookURL, cfg.WebhookSecret); err != nil {
+			return cfg, err
+		}
 	}
 
 	opts := hd.DefaultOptions()
@@ -154,12 +162,12 @@ func loadConfig() (config, error) {
 	cfg.CacheTTL = time.Duration(ttlDays) * 24 * time.Hour
 	cfg.CacheCleanupInterval = time.Duration(cleanupMinutes) * time.Minute
 
-	adminIDs, err := admin.ParseAdminIDs(os.Getenv("ADMIN_IDS"))
+	adminIDs, firstAdmin, err := admin.ParseAdminIDs(os.Getenv("ADMIN_IDS"))
 	if err != nil {
 		return cfg, err
 	}
 	cfg.AdminIDs = adminIDs
-	if cfg.AlertChatID, err = envInt64("ALERT_CHAT_ID", 0); err != nil {
+	if cfg.AlertChatID, err = envInt64("ALERT_CHAT_ID", firstAdmin); err != nil {
 		return cfg, err
 	}
 	alertThreadID, err := envInt64("ALERT_THREAD_ID", 0)
@@ -168,6 +176,19 @@ func loadConfig() (config, error) {
 	}
 	cfg.AlertThreadID = int(alertThreadID)
 	return cfg, nil
+}
+
+var webhookSecretPattern = regexp.MustCompile("^[A-Za-z0-9_-]{32,256}$")
+
+func validateWebhook(rawURL, secret string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return errors.New("WEBHOOK_URL must be an HTTPS URL without credentials or fragment")
+	}
+	if !webhookSecretPattern.MatchString(secret) {
+		return errors.New("WEBHOOK_SECRET must contain 32–256 characters (A-Z, a-z, 0-9, _ or -) when WEBHOOK_URL is set")
+	}
+	return nil
 }
 
 func openStore(cfg config) (*storage.Store, error) {
@@ -231,6 +252,9 @@ func main() {
 
 	store, err := openStore(cfg)
 	if err != nil {
+		if cfg.DatabaseURL != "" {
+			log.Fatal("Не удалось открыть хранилище. Проверьте DATABASE_URL и доступ к базе.")
+		}
 		log.Fatalf("Не удалось открыть хранилище: %v", err)
 	}
 	defer func() {
@@ -269,16 +293,10 @@ func main() {
 	}
 	bot, err := tele.NewBot(pref)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal("Не удалось подключиться к Telegram. Проверьте TOKEN и доступ к сети.")
 	}
 
 	alertChatID := cfg.AlertChatID
-	if alertChatID == 0 {
-		for id := range cfg.AdminIDs {
-			alertChatID = id
-			break
-		}
-	}
 	var alertFunc logging.AlertFunc
 	if alertChatID != 0 {
 		alertFunc = func(ctx context.Context, text string) error {
@@ -293,7 +311,7 @@ func main() {
 	alertHandler := logging.NewAlertHandler(
 		slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}),
 		store,
-		alertFunc,
+		alertFunc, cfg.Token, cfg.WebhookSecret, cfg.DatabaseURL,
 	)
 	slog.SetDefault(slog.New(alertHandler))
 	defer alertHandler.Flush()
@@ -301,10 +319,10 @@ func main() {
 	if cfg.WebhookURL != "" {
 		webhook := pref.Poller.(*tele.Webhook)
 		if err := bot.SetWebhook(webhook); err != nil {
-			log.Fatalf("Не удалось установить webhook: %v", err)
+			log.Fatal("Не удалось установить webhook. Проверьте WEBHOOK_URL и доступ к Telegram.")
 		}
 		webhook.IgnoreSetWebhook = true
-		log.Printf("Режим webhook: %s (локальный адрес %s)", cfg.WebhookURL, cfg.WebhookListen)
+		log.Printf("Режим webhook (локальный адрес %s)", cfg.WebhookListen)
 	} else {
 		if err := bot.RemoveWebhook(false); err != nil {
 			log.Printf("Не удалось удалить старый webhook: %v", err)
@@ -316,7 +334,7 @@ func main() {
 	defer adminService.Close()
 	bot.Use(adminService.Middleware())
 	adminService.Register(bot)
-	log.Printf("Админы: %d; алерты: chat %d, thread %d", len(cfg.AdminIDs), alertChatID, cfg.AlertThreadID)
+	log.Printf("Администраторов: %d, алерты включены: %t", len(cfg.AdminIDs), alertChatID != 0)
 
 	queue := hd.RegisterHandlers(bot, appRouter, store, cfg.HandlerOptions)
 	defer queue.Stop()

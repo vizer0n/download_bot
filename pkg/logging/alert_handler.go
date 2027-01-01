@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"log/slog"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,11 @@ type alertState struct {
 	now         func() time.Time
 	mu          sync.Mutex
 	lastAlert   map[string]time.Time
-	wg          sync.WaitGroup
+	slots       chan struct{}
+	// A flush excludes new submissions while waiting for in-flight writes.
+	submit  sync.RWMutex
+	wg      sync.WaitGroup
+	secrets []string
 }
 
 // AlertHandler is a slog.Handler decorator. ERROR-and-above records are
@@ -39,10 +44,12 @@ type AlertHandler struct {
 	groups []string
 }
 
-func NewAlertHandler(next slog.Handler, recorder Recorder, alert AlertFunc) *AlertHandler {
+func NewAlertHandler(next slog.Handler, recorder Recorder, alert AlertFunc, secrets ...string) *AlertHandler {
 	return &AlertHandler{
 		state: &alertState{
 			recorder:    recorder,
+			slots:       make(chan struct{}, 32),
+			secrets:     secrets,
 			alert:       alert,
 			dedupWindow: time.Minute,
 			now:         time.Now,
@@ -60,17 +67,32 @@ func (h *AlertHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h *AlertHandler) Handle(ctx context.Context, record slog.Record) error {
+	clean := slog.NewRecord(record.Time, record.Level, h.state.redact(record.Message), record.PC)
+	record.Attrs(func(a slog.Attr) bool {
+		clean.AddAttrs(h.state.safeAttr(a))
+		return true
+	})
+	record = clean
 	var nextErr error
 	if h.next != nil {
 		nextErr = h.next.Handle(ctx, record)
 	}
-	if h.state != nil && h.state.recorder != nil {
+	if h.state.recorder != nil || (record.Level >= slog.LevelError && h.state.alert != nil) {
+		// Keep stderr available even if the database or Telegram is stalled.
+		h.state.submit.RLock()
+		defer h.state.submit.RUnlock()
+		select {
+		case h.state.slots <- struct{}{}:
+		default:
+			return nextErr
+		}
 		clone := record.Clone()
 		attrs := append([]slog.Attr(nil), h.attrs...)
 		groups := append([]string(nil), h.groups...)
 		h.state.wg.Add(1)
 		go func() {
 			defer h.state.wg.Done()
+			defer func() { <-h.state.slots }()
 			h.state.process(context.WithoutCancel(ctx), clone, attrs, groups)
 		}()
 	}
@@ -78,6 +100,9 @@ func (h *AlertHandler) Handle(ctx context.Context, record slog.Record) error {
 }
 
 func (h *AlertHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	for i, attr := range attrs {
+		attrs[i] = h.state.safeAttr(attr)
+	}
 	clone := *h
 	clone.attrs = append(append([]slog.Attr(nil), h.attrs...), attrs...)
 	if h.next != nil {
@@ -98,6 +123,8 @@ func (h *AlertHandler) WithGroup(name string) slog.Handler {
 // Flush waits for asynchronous log writes and alerts.
 func (h *AlertHandler) Flush() {
 	if h != nil && h.state != nil {
+		h.state.submit.Lock()
+		defer h.state.submit.Unlock()
 		h.state.wg.Wait()
 	}
 }
@@ -127,7 +154,8 @@ func (s *alertState) process(ctx context.Context, record slog.Record, handlerAtt
 	defer cancel()
 	if s.recorder != nil {
 		if err := s.recorder.InsertBotLog(writeCtx, level, event, detailsJSON); err != nil {
-			log.Printf("logging: не удалось записать bot_logs: %v", err)
+			// log.Printf would route this failure back through slog.SetDefault.
+			fmt.Fprintln(os.Stderr, "logging: не удалось записать bot_logs:", s.redact(err.Error()))
 		}
 	}
 	if record.Level < slog.LevelError || s.alert == nil {
@@ -145,7 +173,7 @@ func (s *alertState) process(ctx context.Context, record slog.Record, handlerAtt
 	}
 	text := fmt.Sprintf("🚨 %s: %s\n%s", level, event, truncate(detailsJSON, 3500))
 	if err := s.alert(writeCtx, text); err != nil {
-		log.Printf("logging: не удалось отправить алерт: %v", err)
+		fmt.Fprintln(os.Stderr, "logging: не удалось отправить алерт:", s.redact(err.Error()))
 	}
 }
 
@@ -156,15 +184,45 @@ func (s *alertState) allowAlert(key string) bool {
 	if previous, ok := s.lastAlert[key]; ok && now.Sub(previous) < s.dedupWindow {
 		return false
 	}
-	s.lastAlert[key] = now
-	if len(s.lastAlert) > 1000 {
+	if len(s.lastAlert) >= 1000 {
 		for k, at := range s.lastAlert {
 			if now.Sub(at) >= s.dedupWindow {
 				delete(s.lastAlert, k)
 			}
 		}
+		if len(s.lastAlert) >= 1000 {
+			return false
+		}
 	}
+	s.lastAlert[key] = now
 	return true
+}
+
+// Network errors often include the full Bot API URL or a signed CDN link.
+var logURL = regexp.MustCompile(`(?i)(https?|postgres(ql)?)://[^\s"']+`)
+
+func (s *alertState) redact(text string) string {
+	for _, secret := range s.secrets {
+		if secret != "" {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	return logURL.ReplaceAllString(text, "[url]")
+}
+
+func (s *alertState) safeAttr(a slog.Attr) slog.Attr {
+	v := a.Value.Resolve()
+	switch v.Kind() {
+	case slog.KindGroup:
+		group := append([]slog.Attr(nil), v.Group()...)
+		for i, nested := range group {
+			group[i] = s.safeAttr(nested)
+		}
+		v = slog.GroupValue(group...)
+	case slog.KindString, slog.KindAny:
+		v = slog.StringValue(s.redact(v.String()))
+	}
+	return slog.Attr{Key: a.Key, Value: v}
 }
 
 func addAttr(details map[string]interface{}, prefix string, attr slog.Attr) {
@@ -178,12 +236,6 @@ func addAttr(details map[string]interface{}, prefix string, attr slog.Attr) {
 			addAttr(details, key, nested)
 		}
 		return
-	}
-	if attr.Value.Kind() == slog.KindAny {
-		if err, ok := attr.Value.Any().(error); ok {
-			details[key] = err.Error()
-			return
-		}
 	}
 	details[key] = attr.Value.Any()
 }

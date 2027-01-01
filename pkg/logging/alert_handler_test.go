@@ -1,10 +1,12 @@
 package logging
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"strings"
 	"sync"
@@ -132,5 +134,48 @@ func TestAlertHandlerWithGroup(t *testing.T) {
 	}
 	if alerts.count() != 1 || !strings.Contains(alerts.text[0], "processing failed") {
 		t.Fatalf("alerts = %+v", alerts.text)
+	}
+}
+
+func TestRedactionCoversAllSinks(t *testing.T) {
+	var stderr bytes.Buffer
+	db, alerts := &fakeRecorder{}, &fakeAlert{}
+	h := NewAlertHandler(slog.NewTextHandler(&stderr, nil), db, alerts.send, "test-secret", "")
+	slog.New(h).With("context", "test-secret").Error("failed test-secret",
+		"err", errors.New("Post https://api.telegram.org/bot123/sendMessage: timeout"),
+		slog.Group("media", "url", "https://cdn.example/video?sig=private"))
+	h.Flush()
+	if alerts.count() != 1 || len(db.snapshot()) != 1 {
+		t.Fatal("missing log output")
+	}
+	record := db.snapshot()[0]
+	for _, output := range []string{stderr.String(), record.event + record.details, alerts.text[0]} {
+		for _, raw := range []string{"test-secret", "bot123", "sig=private"} {
+			if strings.Contains(output, raw) {
+				t.Errorf("unredacted %q", raw)
+			}
+		}
+		if !strings.Contains(output, "timeout") {
+			t.Error("lost useful diagnostics")
+		}
+	}
+}
+
+type unavailableRecorder struct{}
+
+func (unavailableRecorder) InsertBotLog(context.Context, string, string, string) error {
+	return errors.New("unavailable")
+}
+
+func TestRecorderFailureBypassesDefaultLogger(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(previous)
+	h := NewAlertHandler(nil, unavailableRecorder{}, nil)
+	slog.New(h).Error("failed")
+	h.Flush()
+	if output.Len() != 0 {
+		t.Fatal("recursive logging via log.Default")
 	}
 }

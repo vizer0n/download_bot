@@ -27,6 +27,10 @@ func CacheKey(raw string) string {
 	u.Host = strings.TrimPrefix(strings.ToLower(u.Host), "www.")
 	u.Path = strings.TrimSuffix(u.Path, "/")
 	u.Fragment = ""
+	if host == "vt.tiktok.com" || host == "vm.tiktok.com" {
+		u.RawQuery = ""
+		u.ForceQuery = false
+	}
 	return u.String()
 }
 

@@ -354,13 +354,12 @@ func TestGetVideoInfoSanitizesFileNames(t *testing.T) {
 }
 
 func TestTiktokVideoEndToEndWithLocalServer(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/page":
 			item := validItem()
-			item["video"].(map[string]any)["playAddr"] = srv.URL + "/video.mp4"
-			item["video"].(map[string]any)["originCover"] = srv.URL + "/cover.jpg"
+			item["video"].(map[string]any)["playAddr"] = "http://" + r.Host + "/video.mp4"
+			item["video"].(map[string]any)["originCover"] = "http://" + r.Host + "/cover.jpg"
 			delete(item, "music")
 			payload, _ := json.Marshal(wrapItem(item))
 			_, _ = fmt.Fprintf(w, `<html><body><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">%s</script></body></html>`, payload)

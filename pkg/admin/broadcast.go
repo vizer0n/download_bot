@@ -54,7 +54,6 @@ func (s *Service) handleBroadcastContent(c tele.Context) error {
 	if message == nil || sender == nil {
 		return nil
 	}
-	s.clearState(sender.ID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -95,8 +94,8 @@ func (s *Service) startBroadcastCallback(c tele.Context, data string) error {
 		ack(c, "Рассылка не найдена", true)
 		return nil
 	}
-	if broadcast.Status != "draft" {
-		ack(c, fmt.Sprintf("Рассылка уже в статусе «%s»", broadcast.Status), true)
+	if broadcast.AdminID != c.Sender().ID || broadcast.Status != "draft" {
+		ack(c, "Этот черновик недоступен", true)
 		return nil
 	}
 
@@ -146,7 +145,7 @@ func (s *Service) cancelBroadcastCallback(c tele.Context, data string) error {
 		ack(c, "Рассылка не найдена", true)
 		return nil
 	}
-	if broadcast.Status != "draft" {
+	if broadcast.AdminID != c.Sender().ID || broadcast.Status != "draft" {
 		ack(c, "Эту рассылку уже нельзя отменить", true)
 		return nil
 	}
@@ -275,7 +274,11 @@ loop:
 
 	s.saveBroadcastProgress(broadcast.ID, sent, failed)
 	finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	if err := s.store.UpdateBroadcastStatus(finishCtx, broadcast.ID, "done"); err != nil {
+	status := "done"
+	if stopErr != nil {
+		status = "interrupted"
+	}
+	if err := s.store.UpdateBroadcastStatus(finishCtx, broadcast.ID, status); err != nil {
 		slog.Error("broadcast_finish_failed", "err", err, "broadcast_id", broadcast.ID)
 	}
 	cancel()
@@ -288,7 +291,7 @@ loop:
 		if errors.Is(stopErr, context.Canceled) {
 			report += "\n⚠️ Остановлена при завершении работы"
 		} else {
-			report += fmt.Sprintf("\n⚠️ Остановлена: %v", stopErr)
+			report += "\n⚠️ Рассылка остановлена из-за ошибки. Проверьте журнал."
 		}
 	}
 	if _, err := s.api.Send(&tele.User{ID: broadcast.AdminID}, report); err != nil {

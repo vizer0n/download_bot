@@ -77,17 +77,20 @@ func newAdminService(t *testing.T) (*Service, *storage.Store, *fakeAPI) {
 }
 
 func TestParseAdminIDs(t *testing.T) {
-	ids, err := ParseAdminIDs("100, 200\n-300; 400")
+	ids, first, err := ParseAdminIDs("100, 200\n300; 400")
+	if first != 100 {
+		t.Fatal("wrong first admin")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []int64{100, 200, -300, 400} {
+	for _, id := range []int64{100, 200, 300, 400} {
 		if !svcContains(ids, id) {
 			t.Fatalf("ParseAdminIDs() missed %d", id)
 		}
 	}
-	for _, raw := range []string{"abc", "1, nope", "0"} {
-		if _, err := ParseAdminIDs(raw); err == nil {
+	for _, raw := range []string{"abc", "1, nope", "0", "-100"} {
+		if _, _, err := ParseAdminIDs(raw); err == nil {
 			t.Fatalf("ParseAdminIDs(%q) error = nil", raw)
 		}
 	}
@@ -163,12 +166,14 @@ func TestRunBroadcastReportAndBlockedUsers(t *testing.T) {
 
 type fakeContext struct {
 	tele.Context
-	sender  *tele.User
-	message *tele.Message
-	chat    *tele.Chat
-	sends   []interface{}
+	callback *tele.Callback
+	sender   *tele.User
+	message  *tele.Message
+	chat     *tele.Chat
+	sends    []interface{}
 }
 
+func (c *fakeContext) Callback() *tele.Callback  { return c.callback }
 func (c *fakeContext) Sender() *tele.User        { return c.sender }
 func (c *fakeContext) Message() *tele.Message    { return c.message }
 func (c *fakeContext) Chat() *tele.Chat          { return c.chat }
@@ -187,11 +192,11 @@ func TestMiddlewareTracksAndCapturesBroadcastContent(t *testing.T) {
 		t.Fatal("broadcast content should be consumed before the normal handler")
 		return nil
 	})
-	message := &tele.Message{ID: 7, Text: "hello everyone", Chat: &tele.Chat{ID: 100}}
+	message := &tele.Message{ID: 7, Text: "hello everyone", Chat: &tele.Chat{ID: 100, Type: tele.ChatPrivate}}
 	c := &fakeContext{
 		sender:  &tele.User{ID: 100, Username: "admin"},
 		message: message,
-		chat:    &tele.Chat{ID: 100},
+		chat:    &tele.Chat{ID: 100, Type: tele.ChatPrivate},
 	}
 	if err := handler(c); err != nil {
 		t.Fatal(err)
@@ -256,5 +261,54 @@ func TestIsUserBlockedError(t *testing.T) {
 	}
 	if isUserBlockedError(&tele.Error{Code: 400, Description: "bad request"}) {
 		t.Fatal("400 error recognized as blocked")
+	}
+}
+
+func TestAdminCannotExposeMenuOrDraftInGroup(t *testing.T) {
+	svc, store, api := newAdminService(t)
+	c := &fakeContext{sender: &tele.User{ID: 100}, chat: &tele.Chat{Type: tele.ChatGroup, ID: -1}, message: &tele.Message{Text: "group post"}}
+	svc.setState(100, stateAwaitingBroadcast)
+	if err := svc.Middleware()(svc.handleAdminCommand)(c); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.sends) != 1 || !strings.Contains(c.sends[0].(string), "запрещён") {
+		t.Fatal("group admin menu exposed")
+	}
+	if len(api.copies) != 0 || svc.getState(100) != stateAwaitingBroadcast {
+		t.Fatal("consumed group text")
+	}
+	users, err := store.ListActiveUsersAfter(context.Background(), 0, 10)
+	if err != nil || len(users) != 0 {
+		t.Fatal("group member added to broadcast audience")
+	}
+}
+
+func TestBroadcastCallbackIsNotContent(t *testing.T) {
+	svc, _, api := newAdminService(t)
+	svc.setState(100, stateAwaitingBroadcast)
+	c := &fakeContext{sender: &tele.User{ID: 100}, chat: &tele.Chat{Type: tele.ChatPrivate, ID: 100},
+		message: &tele.Message{Text: "menu"}, callback: &tele.Callback{Data: "adm:bc:newcancel"}}
+	called := false
+	if err := svc.Middleware()(func(tele.Context) error { called = true; return nil })(c); err != nil {
+		t.Fatal(err)
+	}
+	if !called || len(api.copies) != 0 {
+		t.Fatal("callback intercepted as a broadcast")
+	}
+}
+
+func TestTelebotMediaReachesBroadcastMiddleware(t *testing.T) {
+	svc, _, api := newAdminService(t)
+	bot, err := tele.NewBot(tele.Settings{Offline: true, Synchronous: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot.Use(svc.Middleware())
+	svc.Register(bot)
+	svc.setState(100, stateAwaitingBroadcast)
+	bot.ProcessUpdate(tele.Update{Message: &tele.Message{ID: 7, Sender: &tele.User{ID: 100},
+		Chat: &tele.Chat{ID: 100, Type: tele.ChatPrivate}, Photo: &tele.Photo{}, Caption: "photo post"}})
+	if len(api.copies) != 1 || !api.copies[0].hasMarkup {
+		t.Fatal("missing preview")
 	}
 }
